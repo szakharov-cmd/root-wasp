@@ -126,6 +126,21 @@ class StudioTests(unittest.TestCase):
         self.assertEqual((self.root/"hello.txt").read_text(),"original")
         self.assertEqual(server.one("select status from tasks where id=?",(tid,))["status"],"done")
 
+    def test_save_artifact_without_repo_and_permission(self):
+        server.execute("update projects set repo='' where id=?",(self.pid,))
+        for permission in (True,False):
+            aid=self.agent("Writer"+str(permission),tools=["write"] if permission else [])
+            tid=self.task(aid)
+            responses=[{"message":{"tool_calls":[{"function":{"name":"save_artifact","arguments":{"name":"design.md","content":"Design draft"}}}]}},{"message":{"content":"Done"}}]
+            def fake(path,data=None,timeout=0):
+                if path=="/api/tags":return {"models":[{"name":"local:latest","size":1000}]}
+                if path=="/api/ps":return {"models":[]}
+                return responses.pop(0)
+            with patch.object(server,"ollama",side_effect=fake):server.run_task(tid)
+            files=server.rows("select * from artifacts where task_id=? and name='design.md'",(tid,))
+            self.assertEqual(bool(files),permission)
+            if permission:self.assertEqual(files[0]["content"],"Design draft")
+
     def test_remote_models_blocked(self):
         for model in ["test:cloud","test-cloud","cloud"]:
             with self.assertRaises(ValueError): server.agent_data({"name":"Test","model":model})

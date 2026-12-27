@@ -62,6 +62,16 @@ assert.match(node('#content').innerHTML,/data-disable-adapter="inkscape"/);
 vm.runInContext("state.tab='tasks';state.detailTab='overview';state.detail={...state.tasks[0],attachments:[{id:12,name:'reference.png',width:160,height:80}],outputs:[{path:'deliverables/result.png',format:'png',width:320,height:160}]};render()",context);
 assert.match(node('#content').innerHTML,/tasks\/1\/attachments\/12/);
 assert.match(node('#content').innerHTML,/deliverables%2Fresult.png/);
-vm.runInContext("state.tab='chat';state.chatRefs=[{name:'ref.png'}];render()",context);
+vm.runInContext("state.tab='chat';state.selected=null;state.detail=null;state.chatRefs=[{name:'ref.png'}];render()",context);
 assert.match(node('#content').innerHTML,/id="chat-refs"/);
 assert.match(node('#content').innerHTML,/data-remove-ref="0"/);
+
+vm.runInContext("state.tab='tasks';state.selected=1;state.detailTab='overview';state.detail={...state.tasks[0],mode:'workflow',status:'failed',workflow:{config:{max_rounds:12,max_calls:120,max_minutes:180},calls:120,active_seconds:30,steps:[],error:'Task-wide model call budget exhausted',attention:'call_limit'}};render()",context);
+assert.match(node('#content').innerHTML,/Исчерпан лимит вызовов модели/);
+for(const action of ['resume','extend','restart'])assert.match(node('#content').innerHTML,new RegExp('data-chat-action="'+action+'"'));
+assert.doesNotMatch(node('#content').innerHTML,/id="chat-form"/);
+assert.doesNotMatch(node('#content').innerHTML,/id="task-search"/);
+vm.runInContext("state.detail={...state.detail,status:'running',events:[{id:1,kind:'handoff',source_id:1,target_id:2,time:2,message:'Assigned'},{id:2,kind:'handoff',source_id:2,target_id:3,time:3,message:'Ready for QA'},{id:3,kind:'model_start',agent_id:3,time:4,message:'Running'}]};state.detailTab='timeline';render()",context);
+assert.equal((node('#content').innerHTML.match(/class="flow-node /g)||[]).length,3);
+assert.match(node('#content').innerHTML,/flow-chain/);
+assert.match(node('#content').innerHTML,/flow-edge-live/);

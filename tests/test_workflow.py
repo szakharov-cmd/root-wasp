@@ -252,6 +252,64 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("tools",self.requests[-2])
         self.assertEqual(self.task(tid)["status"],"done")
 
+    def test_resume_at_lifetime_caps_and_restart_keeps_references(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":12,"max_calls":120,"max_minutes":180})
+        tid=self.create()
+        with self.fake_model([self.plan(),"draft",'{"verdict":"FAIL","feedback":"fix"}']):
+            # Force exhaustion immediately after planning.
+            state=self.state(tid)
+            state["config"]["max_calls"]=1
+            server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"failed")
+        state=self.state(tid);state["config"]["max_calls"]=120;state["calls"]=120
+        state["active_seconds"]=10800
+        state["steps"][0]["attempts"]=[{"work":"draft","review":{"verdict":"FAIL","feedback":"fix"}} for _ in range(12)]
+        state["steps"][0]["status"]="fail"
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        workflow.control(server,self.pid,tid,"resume")
+        resumed=self.state(tid)
+        self.assertEqual(resumed["calls"],120)
+        self.assertEqual(resumed["config"]["max_calls"],144)
+        self.assertEqual(resumed["config"]["max_rounds"],14)
+        self.assertEqual(resumed["config"]["max_minutes"],200)
+        with self.fake_model(["corrected",'{"verdict":"PASS","feedback":"good"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertEqual(self.state(tid)["calls"],122)
+        with server.db() as c:
+            c.execute("insert into task_attachments(task_id,name,mime,width,height,data) values(?,?,?,?,?,?)",(tid,"ref.png","image/png",1,1,b"reference"))
+        new=workflow.control(server,self.pid,tid,"restart")["id"]
+        self.assertNotEqual(new,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertEqual(self.task(new)["prompt"],self.task(tid)["prompt"])
+        self.assertEqual(self.state(new)["calls"],0)
+        self.assertEqual(self.state(new)["config"]["max_calls"],120)
+        self.assertEqual(self.state(new)["restarted_from"],tid)
+        self.assertEqual(server.one("select data from task_attachments where task_id=?",(new,))["data"],b"reference")
+
+    def test_qa_can_request_user_action_instead_of_spending_retries(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":3})
+        tid=self.create()
+        with self.fake_model([self.plan(),"draft",'{"verdict":"NEEDS_USER","feedback":"Provide final dimensions"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        self.assertEqual(self.state(tid)["attention"],"user_action")
+        self.assertEqual(self.state(tid)["calls"],3)
+        workflow.control(server,self.pid,tid,"resume",{"note":"1920 x 1080"})
+        with self.fake_model(["corrected",'{"verdict":"PASS","feedback":"correct size"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertIn("1920 x 1080",json.dumps(self.requests[-2]))
+
+    def test_extend_above_original_cap(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":12,"max_calls":120,"max_minutes":180})
+        tid=self.create()
+        server.execute("update tasks set status='failed' where id=?",(tid,))
+        workflow.control(server,self.pid,tid,"extend",{"rounds":2,"calls":24,"minutes":20})
+        cfg=self.state(tid)["config"]
+        self.assertEqual((cfg["max_rounds"],cfg["max_calls"],cfg["max_minutes"]),(14,144,200))
+
     def test_chunk_review_resumes_at_next_part_after_pause(self):
         workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
         tid=self.create()

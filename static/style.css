@@ -164,3 +164,45 @@ dialog::backdrop{background:#20261d40;backdrop-filter:blur(2px)}
 .reference-item img{width:100%;height:100px;object-fit:contain;background:var(--bg);border-radius:4px}
 .reference-item span{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .reference-item small{font-size:11px;color:var(--muted)}
+
+/* Focused task view: the project list and composer are not repeated. */
+.task-focus{margin:0;padding:0;border:0;background:transparent;max-width:100%;min-width:0}
+.task-focus .detail-heading{padding:0 0 12px}
+.back-link{border:0;background:transparent;padding:5px 0;color:var(--muted);font-size:13px}
+.back-link:hover{color:var(--text)}
+.task-heading-meta{display:flex;align-items:center;gap:12px;margin:17px 0 4px;flex-wrap:wrap}
+.task-focus .detail-heading h2{font-size:26px;margin:5px 0 9px;line-height:1.28}
+.task-controls{display:flex;gap:7px;flex-wrap:wrap;margin:8px 0 0;align-items:center}
+.task-progress{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;margin:10px 0}
+.attention-box{display:grid;grid-template-columns:26px minmax(0,1fr);gap:10px;background:#fff8e9;border:1px solid #e8c98b;border-left:3px solid #c08929;border-radius:7px;padding:13px 15px;margin-top:14px;color:#6b4d19}
+.attention-error{background:#fff2ef;border-color:#e4b7af;border-left-color:#bb6456;color:#783e36}
+.attention-mark{border:1px solid currentColor;border-radius:50%;width:21px;height:21px;display:grid;place-items:center;font-weight:700;font-size:13px}
+.attention-copy{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;font-size:13px;margin:5px 0 9px}
+.task-focus .detail-tabs{border-bottom:1px solid var(--line);margin:0 0 18px;gap:20px;overflow-x:auto;white-space:nowrap;flex-wrap:nowrap}
+.task-brief{padding:10px 0 12px;border-bottom:1px solid var(--line);color:var(--muted);font-size:13px}
+.task-brief summary{cursor:pointer;font-weight:550}
+.task-brief .tasktext{margin-top:10px;color:var(--text)}
+.step-compact{padding:0;background:transparent;border:0;border-bottom:1px solid var(--line);border-radius:0}
+.step-compact>summary{list-style:none;display:flex;align-items:center;gap:10px;padding:11px 1px;cursor:pointer}
+.step-compact>summary::before{content:'›';color:var(--muted);font-size:19px}
+.step-compact[open]>summary::before{transform:rotate(90deg)}
+.step-compact>summary::-webkit-details-marker{display:none}
+.step-title{flex:1;min-width:0;overflow-wrap:anywhere;color:var(--text);font-weight:550}
+.step-title small{display:block;color:var(--muted);font-weight:400;font-size:11px}
+.step-compact[open]{padding-bottom:12px}
+.step-compact .work-result,.result-body .tasktext{max-height:unset;overflow-wrap:anywhere}
+.result-body{margin:20px 0;padding-top:12px;border-top:1px solid var(--line)}
+.flow-panel{margin:0 0 20px;min-width:0}
+.flow-scroll{overflow-x:auto;overscroll-behavior-x:contain;max-width:100%;padding:8px 0 12px}
+.flow-chain{display:flex;align-items:center;gap:6px;min-width:max-content;padding:6px 2px}
+.flow-chain .flow-node{width:auto;max-width:160px;flex:none;padding:7px 9px;gap:6px;font-size:12px}
+.flow-chain .flow-avatar{width:24px;height:24px;font-size:10px}
+.flow-connector{width:58px;flex:none;display:grid;gap:1px;align-items:center}
+.flow-connector time{font-size:9px;color:var(--muted);text-align:center;font-variant-numeric:tabular-nums}
+.flow-connector .flow-edge{height:16px}
+.flow-connector .flow-edge:after{top:3px}
+.flow-connector .flow-edge i{top:4px}
+.flow-break{color:var(--muted);padding:0 4px}
+.flow-panel+.stacked{padding:12px 14px}
+.lane{margin-bottom:7px}.lane-track{height:19px}.timeline-segment{top:4px;height:11px}
+@media(max-width:680px){.task-focus .detail-heading h2{font-size:21px}.task-focus .detail-tabs{gap:15px}.attention-box{padding:10px;grid-template-columns:21px minmax(0,1fr)}.flow-chain .flow-avatar{display:none}}

@@ -61,7 +61,7 @@ def save_team(api,pid,data):
       (pid,leader,reviewer or None,rounds,calls,minutes,approval,require_tests,require_godot))
     return team(api,pid)
 
-def create(api,pid,data):
+def create(api,pid,data,source_id=None):
     cfg=team(api,pid)
     if not cfg: raise ValueError("Configure project team first")
     mode=data.get("mode","workflow")
@@ -89,6 +89,16 @@ def create(api,pid,data):
            "repo":api.one("select repo from projects where id=?",(pid,))["repo"]}
     refs=attachments.prepare(data)
     with api.db() as c:
+        c.execute("begin immediate")
+        if source_id is not None:
+            source=c.execute("select * from tasks where id=? and project_id=? and mode in ('workflow','discussion')",(source_id,pid)).fetchone()
+            if not source or source["status"] not in ("failed","needs_review","paused","interrupted","cancelled","done"):
+                raise ValueError("Stop the original task before restarting")
+            state["restarted_from"]=source_id
+            refs=[tuple(r) for r in c.execute("select name,mime,width,height,data from task_attachments where task_id=? order by id",(source_id,))]
+            if source["status"] in ("paused","interrupted"):
+                c.execute("update tasks set status='cancelled' where id=?",(source_id,))
+                c.execute("update team_runs set control='cancel' where task_id=?",(source_id,))
         tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",
                       (pid,cfg["leader_id"],prompt,time.time(),mode)).lastrowid
         c.execute("insert into team_runs(task_id,state) values(?,?)",(tid,json.dumps(state,ensure_ascii=False)))
@@ -115,6 +125,9 @@ def chats(api,pid):
 
 def control(api,pid,tid,action,data=None):
     data=data or {}
+    if action=="restart":
+        source=api.one("select prompt,mode from tasks where id=? and project_id=? and mode in ('workflow','discussion')",(tid,pid))
+        return create(api,pid,{"prompt":source["prompt"],"mode":source["mode"]},source_id=tid)
     with api.db() as c:
         c.execute("begin immediate")
         task=c.execute("select * from tasks where id=? and project_id=? and mode in ('workflow','discussion')",(tid,pid)).fetchone()
@@ -130,16 +143,21 @@ def control(api,pid,tid,action,data=None):
             state["approved"]=True
             c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
             c.execute("update tasks set status='queued',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
-        elif action=="resume" and status in ("paused","interrupted"):
-            c.execute("update team_runs set control='' where task_id=?",(tid,))
-            c.execute("update tasks set status='queued',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
-        elif action=="extend" and status in ("needs_review","failed","paused","interrupted") and task["mode"]=="workflow":
+        elif action in ("resume","extend") and status in ("needs_review","failed","paused","interrupted"):
             cfg=state["config"]
-            increments=(int(data.get("rounds",0)),int(data.get("calls",0)),int(data.get("minutes",0)))
-            if any(x<0 for x in increments) or not any(increments):
-                raise ValueError("Choose positive additional limits")
+            pending=next((x for x in state["steps"] if x["status"]!="pass"),None)
+            exhausted_rounds=bool(pending and pending["attempts"] and pending["attempts"][-1].get("review") and len(pending["attempts"])>=cfg["max_rounds"])
+            if action=="resume":
+                # Renew only an exhausted limit. Each confirmation remains bounded,
+                # while lifetime usage and all accepted work are retained.
+                increments=(2 if exhausted_rounds else 0,
+                            24 if state["calls"]>=cfg["max_calls"] else 0,
+                            20 if state["active_seconds"]>=cfg["max_minutes"]*60 else 0)
+            else:
+                increments=(int(data.get("rounds",0)),int(data.get("calls",0)),int(data.get("minutes",0)))
+                if not any(increments): raise ValueError("Choose positive additional limits")
             for key,extra,cap in zip(("max_rounds","max_calls","max_minutes"),increments,(MAX_ROUNDS,MAX_CALLS,MAX_MINUTES)):
-                if cfg[key]+extra>cap: raise ValueError("Maximum workflow limit exceeded: "+key)
+                if not 0<=extra<=cap: raise ValueError("Maximum additional workflow limit exceeded: "+key)
                 cfg[key]+=extra
             note=str(data.get("note","")).strip()[:4000]
             current_repo=c.execute("select repo from projects where id=?",(pid,)).fetchone()["repo"]
@@ -154,7 +172,7 @@ def control(api,pid,tid,action,data=None):
                 snapshot["tools"]=json.dumps([x for x in json.loads(snapshot["tools"]) if x in current_tools])
             pending=next((x for x in state["steps"] if x["status"]!="pass"),None)
             if pending:
-                pending["continuation_note"]=note
+                if note:pending["continuation_note"]=note
                 attempts=pending["attempts"]
                 last=attempts[-1] if attempts else None
                 if last and last.get("work") and last.get("review") and not note:
@@ -167,7 +185,8 @@ def control(api,pid,tid,action,data=None):
                         if review.get("code")=="execution_infrastructure":last.pop("execution_review",None)
                         pending["status"]="reviewing"
             state["error"]=""
-            state["phase"]="execution" if state["steps"] else "plan"
+            state.pop("attention",None)
+            state["phase"]="discussion" if task["mode"]=="discussion" else "execution" if state["steps"] else "plan"
             state.setdefault("extensions",[]).append({"time":time.time(),"rounds":increments[0],"calls":increments[1],"minutes":increments[2],"note":note})
             c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
             c.execute("update tasks set status='queued',result='',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
@@ -180,7 +199,9 @@ def control(api,pid,tid,action,data=None):
             if status!="running":
                 c.execute("update tasks set status='cancelled' where id=?",(tid,))
         else: raise ValueError("Action not allowed in current task state")
-    if enqueue: api.POOL.submit(run,api,tid)
+    if enqueue:
+        if action in ("resume","extend"):api.log(tid,"Workflow "+action+"; additional limits: "+str(increments),"continuation")
+        api.POOL.submit(run,api,tid)
     return {"id":tid}
 
 def parse_json(text):
@@ -217,8 +238,10 @@ def review_validate(text):
     result=parse_json(text)
     verdict=str(result.get("verdict","")).upper()
     feedback=str(result.get("feedback","")).strip()
-    if verdict not in ("PASS","FAIL") or not feedback:
-        raise ValueError("QA did not return valid PASS/FAIL and feedback")
+    if verdict not in ("PASS","FAIL","NEEDS_USER") or not feedback:
+        raise ValueError("QA did not return valid PASS/FAIL/NEEDS_USER and feedback")
+    if verdict=="NEEDS_USER":
+        return {"verdict":"FAIL","code":"user_action","feedback":feedback[:12000]}
     return {"verdict":verdict,"feedback":feedback[:12000]}
 
 def split_review(text,limit):
@@ -359,7 +382,7 @@ def run(api,tid):
                 attempts=step["attempts"]
                 if not attempts or attempts[-1].get("review"):
                     if len(attempts)>=cfg["max_rounds"]:
-                        state["phase"]="needs_review"; save("needs_review",report()); return
+                        state["phase"]="needs_review"; state["attention"]="round_limit"; save("needs_review",report()); return
                     attempts.append({"work":"","review":None})
                 current=attempts[-1]
                 if not current["work"]:
@@ -388,6 +411,7 @@ def run(api,tid):
                 boundary()
                 api.log(tid,f"Workflow {step['id']}: independent QA","handoff",source=step["agent_id"],target=reviewer["id"])
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
+                if step.get("continuation_note"):qa_base+="\nUser clarification: "+step["continuation_note"]
                 if cfg.get("require_godot"):
                     if "execution_review" not in current:
                         api.log(tid,f"Workflow {step['id']}: independent Godot tests")
@@ -405,7 +429,7 @@ def run(api,tid):
                         current["review"]={"verdict":"FAIL","feedback":check["feedback"]}
                         if check.get("infrastructure"):
                             current["review"]["code"]="execution_infrastructure"
-                            step["status"]="fail";state["phase"]="needs_review";save("needs_review",report());return
+                            step["status"]="fail";state["phase"]="needs_review";state["attention"]="execution_infrastructure";save("needs_review",report());return
                     else:qa_base+="\nRecorded Godot validation: "+check["feedback"]
                 if cfg.get("require_tests"):
                     if "execution_review" not in current:
@@ -442,7 +466,7 @@ def run(api,tid):
                     review_limit=max(1000,min(20000,room))
                     chunks=split_review(current["work"],review_limit)
                     def review_json(prompt):
-                        raw=model_json(reviewer,prompt,token_limit=1024)
+                        raw=model_json(reviewer,prompt+"\nException: if and only if a concrete decision, asset, or manual action from the user is essential and agents cannot proceed, return JSON verdict NEEDS_USER with the exact request in feedback. Do not use this for ordinary correctable defects.",token_limit=1024)
                         try: return review_validate(raw)
                         except (ValueError,TypeError,KeyError) as e:
                             return {"verdict":"FAIL","feedback":"Invalid QA response: "+str(e)}
@@ -470,6 +494,7 @@ def run(api,tid):
                         bad=next((x for x in parts if x["verdict"]=="FAIL"),None)
                         if bad:
                             current["review"]={"verdict":"FAIL","feedback":f"QA part {bad['index']}/{len(chunks)}: "+bad["feedback"]}
+                            if bad.get("code"):current["review"]["code"]=bad["code"]
                         else:
                             boundary()
                             # A global review is required even if every isolated part
@@ -482,6 +507,8 @@ def run(api,tid):
                 step["status"]="pass" if current["review"]["verdict"]=="PASS" else "fail"
                 api.log(tid,f"Workflow {step['id']}: {step['status'].upper()}")
                 save()
+                if current["review"].get("code")=="user_action":
+                    state["attention"]="user_action";state["phase"]="needs_review";save("needs_review",report());return
                 boundary() if step["status"]!="pass" else None
         state["phase"]="done"; save("done",report())
     except Stop:
@@ -490,5 +517,7 @@ def run(api,tid):
         state["phase"]="cancelled"; save("cancelled",report())
     except Exception as e:
         state["error"]=str(e)
+        state["attention"]=("call_limit" if "call budget exhausted" in str(e) else
+                            "time_limit" if "time limit reached" in str(e).lower() else "execution_error")
         api.log(tid,"Workflow failed: "+str(e))
         save("failed",str(e)+"\n\n"+report())

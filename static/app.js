@@ -39,7 +39,6 @@ async function loadProject(pid,full=false){
   const changed=JSON.stringify(tasks)!==JSON.stringify(state.tasks);
   state.tasks=tasks;state.agents=agents;state.team=team;
   if(state.selected&&!tasks.some(t=>t.id===state.selected))state.selected=null;
-  if(!state.selected&&state.tab==='chat') state.selected=tasks.find(t=>!t.archived&&ACTIVE.includes(t.status))?.id||null;
   const selected=state.selected;
   if(selected&&['chat','tasks'].includes(state.tab)){
     const d=await api(base+'/tasks/'+selected);
@@ -64,7 +63,8 @@ function render(){
   if(state.tab==='system'){renderSystem();return}
   if(state.tab==='trash'){$('#content').innerHTML='<div class="topline"><div><h1>Корзина</h1><p class="muted">Удалённые проекты, которые можно восстановить.</p></div></div>'+(state.trash.length?'<div class="listbox">'+state.trash.map(p=>'<div class="list-row"><div><strong>'+E(p.name)+'</strong><div class="hint">'+E(p.description)+'</div></div><div class="meta">'+(p.repo?archiveLink(p.id):'')+'<button class="secondary" data-restore="'+p.id+'">Восстановить</button><button class="danger" data-purge="'+p.id+'">Удалить навсегда</button></div></div>').join('')+'</div>':'<div class="empty">Корзина пуста.</div>');return}
   if(!p){$('#content').innerHTML='<div class="welcome"><h1>Ваше рабочее пространство</h1><p>Создайте первый проект и соберите команду.</p>'+actions('project','+ Новый проект','primary')+'</div>';return}
-  let body='<div class="project-title"><div><div class="eyebrow">'+E(profileLabels[p.environment?.profile]||'Проект')+'</div><h1>'+E(p.name)+'</h1>'+(p.description?'<p class="muted">'+E(p.description)+'</p>':'')+'</div><div class="meta">'+actions('edit-project','Настроить проект')+actions('trash-project','В корзину')+'</div></div>';
+  const focused=state.detail&&state.selected&&['chat','tasks'].includes(state.tab);
+  let body=focused?'':'<div class="project-title"><div><div class="eyebrow">'+E(profileLabels[p.environment?.profile]||'Проект')+'</div><h1>'+E(p.name)+'</h1>'+(p.description?'<p class="muted">'+E(p.description)+'</p>':'')+'</div><div class="meta">'+actions('edit-project','Настроить проект')+actions('trash-project','В корзину')+'</div></div>';
   if(state.tab==='chat')body+=renderHome();
   if(state.tab==='game')body+=renderGame();
   if(state.tab==='files')body+=renderFiles();
@@ -79,11 +79,13 @@ function render(){
   const cursor=focus?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
   const opened=new Set([...document.querySelectorAll('details[data-detail][open]')].map(x=>x.dataset.detail));
   const y=window.scrollY;
+  const graph=document.querySelectorAll('.flow-scroll')[0], graphLeft=graph?.scrollLeft, graphAtEnd=graph&&graph.scrollWidth-graph.clientWidth-graph.scrollLeft<30;
   $('#content').innerHTML=body;
   document.querySelectorAll('details[data-detail]').forEach(x=>{if(opened.has(x.dataset.detail))x.open=true});
   if(focusId&&document.getElementById(focusId)){const el=document.getElementById(focusId);el.focus({preventScroll:true});el.setSelectionRange(...cursor)}
   window.scrollTo(0,y);
   drawCharts();
+  const newGraph=document.querySelectorAll('.flow-scroll')[0];if(newGraph)newGraph.scrollLeft=graphAtEnd||graphLeft==null?newGraph.scrollWidth:graphLeft;
 }
 function archiveLink(pid){return '<a class="secondary download" href="/api/projects/'+pid+'/repository/archive" download>↓ Архив репозитория</a>'}
 function renderRepository(p){
@@ -219,12 +221,14 @@ function renderAgents(){
   (state.agents.length?'<div class="grid">'+state.agents.map(a=>{let [c,t]=modelInfo(a.model,a.context);return '<article class="panel agent"><div class="agent-head"><div class="avatar">'+E(a.name.slice(0,2).toUpperCase())+'</div><div><h3>'+E(a.name)+'</h3><div class="muted">'+E(a.role)+'</div></div></div><div class="mono">'+E(a.model)+'</div><div class="meta">'+tag(t,c)+tag(a.context/1024+'K context')+'</div><div class="hint">Инструменты: '+E(effectiveTools(a).join(', ')||'нет')+'</div><div class="agent-actions"><button class="secondary" data-edit="'+a.id+'">Настроить</button><button class="secondary" data-task="'+a.id+'">Поручение</button></div></article>'}).join('')+'</div>':'<div class="empty">В проекте ещё нет агентов.</div>');
 }
 function renderHome(){
+  if(state.detail&&state.selected)return renderTaskDetail(state.detail);
   const active=state.tasks.filter(t=>!t.archived&&ACTIVE.includes(t.status));
   let out='<div class="section-title"><h2>Рабочая область</h2><span class="hint">'+active.length+' активных · '+state.tasks.filter(t=>t.status==='done').length+' завершено</span></div>';
+  const attention=state.tasks.filter(t=>!t.archived&&['failed','needs_review','interrupted','waiting_approval','paused'].includes(t.status));
+  if(attention.length)out+='<div class="section-title"><h2>Требуют внимания</h2>'+tag(attention.length,'bad')+'</div>'+taskRows(attention.slice(0,5));
   out+=renderChat();
-  if(state.detail&&state.selected)out+=renderTaskDetail(state.detail);
-  else if(active.length)out+=taskRows(active);
-  const recent=state.tasks.filter(t=>!t.archived&&!ACTIVE.includes(t.status)).slice(0,5);
+  const running=active.filter(t=>!attention.includes(t));if(running.length)out+='<div class="section-title"><h2>Активные задачи</h2></div>'+taskRows(running);
+  const recent=state.tasks.filter(t=>!t.archived&&!ACTIVE.includes(t.status)&&!attention.includes(t)).slice(0,5);
   out+='<div class="section-title"><h2>Недавние задачи</h2><button class="secondary" data-tab="tasks">Все задачи</button></div>'+taskRows(recent);
   return out;
 }
@@ -232,6 +236,7 @@ function taskRows(items){
   return items.length?'<div class="listbox">'+items.map(t=>'<div class="list-row task-row '+(t.id===state.selected?'selected':'')+'"><button class="task-link" data-open-task="'+t.id+'"><span class="task-dot '+E(t.status)+'"></span><span><strong>'+E(taskTitle(t))+'</strong><small>№ '+E(taskNumber(t))+' · '+E(roleName(t.agent_id))+' · '+E(date(t.created))+'</small></span></button>'+workflowTag(t.status)+(t.archived?'<button class="icon" data-unarchive="'+t.id+'" title="Восстановить из архива">↶</button>':!ACTIVE.includes(t.status)?'<button class="icon" data-archive="'+t.id+'" title="Архивировать">⊟</button>':'')+'</div>').join('')+'</div>':'<div class="empty compact">Нет задач.</div>';
 }
 function renderTaskList(){
+  if(state.detail&&state.selected)return renderTaskDetail(state.detail);
   const items=state.tasks.filter(t=>Boolean(t.archived)===state.archive&&(!state.search||t.prompt.toLowerCase().includes(state.search.toLowerCase())));
   return '<div class="section-title"><h2>Задачи</h2>'+actions('task','+ Поручение','primary')+'</div><div class="filterrow"><div class="segmented"><button class="'+(!state.archive?'active':'')+'" data-archive-view="0">Текущие</button><button class="'+(state.archive?'active':'')+'" data-archive-view="1">Архив</button></div><input id="task-search" placeholder="Поиск поручения" value="'+E(state.search)+'"></div>'+taskRows(items)+(state.detail?renderTaskDetail(state.detail):'');
 }
@@ -244,25 +249,35 @@ function journalList(events,project=false){
   if(!events.length)return '<div class="empty compact">Событий пока нет.</div>';
   return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+taskNumber(e)+'</button>':'')+'</span></div>').join('')+'</div>';
 }
+function liveAgents(t){
+  const active=new Set();for(const e of t.events||[]){if(e.kind==='model_start')active.add(e.agent_id);else if(['model_end','agent_done'].includes(e.kind))active.delete(e.agent_id)}
+  return t.status==='running'?active:new Set();
+}
 function flowDiagram(t){
-  const events=t.events||[], all=events.filter(e=>e.kind==='handoff'), handoffs=all.slice(-24);
+  const events=t.events||[], all=events.filter(e=>e.kind==='handoff'), handoffs=all.slice(-40), live=liveAgents(t);
   const recentModel=events.filter(e=>['model_start','model_end','agent_done'].includes(e.kind)).at(-1);
-  const live=t.status==='running'&&recentModel?.kind==='model_start'?recentModel.agent_id:null;
-  const node=(id,active)=>'<div class="flow-node '+(active?'flow-active':'')+'"><span class="flow-avatar">'+E(nameFor(t,id).slice(0,2).toUpperCase())+'</span><span><strong>'+E(nameFor(t,id))+'</strong><small>'+(active?'Выполняет задачу':'Агент')+'</small></span>'+(active?'<span class="flow-pulse"></span>':'')+'</div>';
-  const links=handoffs.map((e,i)=>{const active=i===handoffs.length-1&&live===e.target_id;return '<div class="flow-step"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><div class="flow-transfer">'+node(e.source_id,false)+'<div class="flow-edge '+(active?'flow-edge-live':'')+'"><span></span><i></i></div>'+node(e.target_id,active)+'</div><p>'+E(e.message)+'</p></div>'}).join('');
-  return '<section class="panel flow-panel"><div class="row"><h3>Схема работы команды</h3>'+tag(live?'● Выполняется':workflowTagText(t.status),live?'good':'')+'</div>'+(all.length>24?'<p class="hint">Последние 24 из '+all.length+' передач</p>':'')+(links?'<div class="flow-stack">'+links+'</div>':recentModel?'<div class="flow-single">'+node(recentModel.agent_id,Boolean(live))+'</div>':'<p class="hint">Ожидаем первое событие работы агента.</p>')+'</section>';
+  const node=(id,active)=>'<div class="flow-node '+(active?'flow-active':'')+'"><span class="flow-avatar">'+E(nameFor(t,id).slice(0,2).toUpperCase())+'</span><strong>'+E(nameFor(t,id))+'</strong>'+(active?'<span class="flow-pulse"></span>':'')+'</div>';
+  let previous=null, links='';
+  for(const [i,e] of handoffs.entries()){
+    if(previous!==e.source_id){if(previous!==null)links+='<span class="flow-break" title="Следующая передача">·</span>';links+=node(e.source_id,false)}
+    const active=live.has(e.target_id)&&!handoffs.slice(i+1).some(x=>x.target_id===e.target_id);
+    links+='<div class="flow-connector" title="'+E(e.message)+'"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'}))+'</time><div class="flow-edge '+(active?'flow-edge-live':'')+'"><span></span><i></i></div></div>'+node(e.target_id,active);
+    previous=e.target_id;
+  }
+  return '<section class="flow-panel"><div class="row"><h3>Передачи между агентами</h3><span class="hint">'+all.length+' передач</span></div>'+(all.length>40?'<p class="hint">Последние 40 передач · полная история в журнале</p>':'')+(links?'<div class="flow-scroll" tabindex="0"><div class="flow-chain">'+links+'</div></div>':recentModel?'<div class="flow-chain">'+node(recentModel.agent_id,live.has(recentModel.agent_id))+'</div>':'<p class="hint">Передач пока нет.</p>')+'</section>';
 }
 function workflowTagText(status){return ({done:'Завершено',failed:'Ошибка',cancelled:'Остановлено',needs_review:'Нужны правки',waiting_approval:'Согласование',paused:'Пауза',queued:'В очереди',running:'В работе'})[status]||status}
 function timeline(t){
   const events=t.events||[], handoffs=events.filter(e=>e.kind==='handoff');
-  const actors=Object.values(t.workflow?.participants||{}).filter(a=>events.some(e=>[e.agent_id,e.source_id,e.target_id].includes(a.id)));
+  
   const ids=[...new Set(events.flatMap(e=>[e.agent_id,e.source_id,e.target_id]).filter(Boolean))];
   const starts=events.filter(e=>e.kind==='model_start'), ends=events.filter(e=>e.kind==='model_end');
   const end=t.status==='running'?Math.max(Date.now()/1000,events.at(-1)?.time||t.created):events.at(-1)?.time||t.created;
   const span=Math.max(1,end-t.created);
   let rows=ids.map(id=>{
     const segments=starts.filter(e=>e.agent_id===id).map(e=>{
-      const finish=ends.find(x=>x.agent_id===id&&x.id>e.id);
+      const next=starts.find(x=>x.agent_id===id&&x.id>e.id);
+      const finish=ends.find(x=>x.agent_id===id&&x.id>e.id&&(!next||x.id<next.id))||next;
       const stop=finish?.time||end;
       const left=Math.max(0,100*(e.time-t.created)/span), width=Math.max(.6,100*(stop-e.time)/span);
       return '<span class="timeline-segment '+(!finish&&t.status==='running'?'live':'')+'" data-left="'+Math.min(100,left).toFixed(2)+'" data-width="'+Math.min(100-left,width).toFixed(2)+'" title="'+E(nameFor(t,id))+' · '+Math.round(stop-e.time)+' сек"></span>'
@@ -292,23 +307,35 @@ function drawCharts(){
     if(samples.length===1){const v=value(samples[0]);if(v!=null){ctx.fillStyle=color;ctx.beginPath();ctx.arc(w/2,h-3-v*(h-6)/100,3,0,Math.PI*2);ctx.fill()}}
   });
 }
+function taskAttention(t){
+  const w=t.workflow||{}, step=(w.steps||[]).find(x=>x.status!=='pass'), review=step?.attempts?.at(-1)?.review;
+  if(t.status==='waiting_approval')return ['Нужно ваше согласование','Проверьте план и нажмите «Согласовать», чтобы команда начала работу.'];
+  if(t.status==='needs_review')return [w.attention==='user_action'?'От вас требуется действие':'Нужно ваше решение',review?.feedback||'QA не принял результат. Продолжите работу или уточните ТЗ.'];
+  if(t.status==='failed')return [w.attention==='call_limit'?'Исчерпан лимит вызовов модели':w.attention==='time_limit'?'Исчерпано активное время':'Задача остановилась с ошибкой',w.error||t.result||'Откройте журнал для подробностей.'];
+  if(t.status==='interrupted')return ['Работа прервана','Продолжите с сохранённого этапа или запустите новое поручение.'];
+  if(t.status==='paused')return ['На паузе','Работа продолжится после вашего подтверждения.'];
+  return null;
+}
 function renderTaskDetail(t){
-  const w=t.workflow||{};
+  const w=t.workflow||{}, steps=w.steps||[], cfg=w.config, team=['workflow','discussion'].includes(t.mode);
   const control=(name,label,cls='secondary')=>'<button class="'+cls+'" data-chat-action="'+name+'" data-chat-id="'+t.id+'">'+E(label)+'</button>';
-  let buttons='';
+  let buttons='', extra='';
   if(t.status==='waiting_approval')buttons+=control('approve','Согласовать','primary');
-  if(['paused','interrupted'].includes(t.status)&&['workflow','discussion'].includes(t.mode))buttons+=control('resume','Продолжить','primary');
-  if(t.mode==='workflow'&&['needs_review','failed','paused','interrupted'].includes(t.status))buttons+=control('extend','Увеличить лимиты');
-  if(['queued','running'].includes(t.status)&&['workflow','discussion'].includes(t.mode)&&!t.control&&!t.stop_requested)buttons+=control('pause','Пауза');
+  if(team&&['paused','interrupted','needs_review','failed'].includes(t.status)){
+    buttons+=control('resume','Продолжить','primary')+control('extend','Увеличить лимиты')+control('restart','Начать заново');
+  }else if(team&&['cancelled','done'].includes(t.status))extra+=control('restart','Начать заново');
+  if(['queued','running'].includes(t.status)&&team&&!t.control&&!t.stop_requested)buttons+=control('pause','Пауза');
   if(ACTIVE.includes(t.status)&&!t.stop_requested)buttons+='<button class="danger" data-stop-task="'+t.id+'">■ Остановить</button>';
   if(t.stop_requested&&t.status==='running')buttons+='<span class="hint">Останавливаем…</span>';
-  if(!ACTIVE.includes(t.status))buttons+='<button class="secondary" data-'+(t.archived?'unarchive':'archive')+'="'+t.id+'">'+(t.archived?'Восстановить':'В архив')+'</button>';
+  if(!ACTIVE.includes(t.status))extra+='<button class="secondary" data-'+(t.archived?'unarchive':'archive')+'="'+t.id+'">'+(t.archived?'Восстановить':'В архив')+'</button>';
   const list=[['overview','Результат'],['timeline','Таймлайн'],['resources','Ресурсы'],['logs','Журнал'],['artifacts','Артефакты']];
-  const sample=t.samples?.at(-1);
-  const pct=(a,b)=>a==null||!b?'—':Math.round(100*a/b)+'%';
+  const sample=t.samples?.at(-1), pct=(a,b)=>a==null||!b?'—':Math.round(100*a/b)+'%';
   const live=t.status==='running'?'<div class="live-strip"><span class="live-dot"></span><span>CPU '+E(sample?.cpu==null?'—':Math.round(sample.cpu)+'%')+'</span><span>GPU '+E(sample?.gpu==null?'—':Math.round(sample.gpu)+'%')+'</span><span>RAM '+E(pct(sample?.ram_used,sample?.ram_total))+'</span><span>VRAM '+E(pct(sample?.vram_used,sample?.vram_total))+'</span><button class="inline-link" data-detail-tab="resources">Графики</button></div>':'';
-  let content=state.detailTab==='timeline'?timeline(t):state.detailTab==='resources'?resourcePanel(t):state.detailTab==='logs'?journalList(t.events||[])+executionPanel(t,id=>nameFor(t,id)):state.detailTab==='artifacts'?artifactList(t.artifacts||[]):chatMessage(t);
-  return '<section class="task-detail"><div class="detail-heading"><div class="row"><span class="eyebrow">Задача #'+taskNumber(t)+'</span><button class="icon" data-close-task title="Закрыть задачу">×</button></div><h2>'+E(taskTitle(t))+'</h2><div class="row detail-actions"><div>'+workflowTag(t.status)+' <span class="hint">'+E(date(t.created))+'</span></div><div class="meta">'+buttons+'</div></div>'+live+'</div><div class="tabs detail-tabs">'+list.map(([id,label])=>'<button class="tab '+(state.detailTab===id?'active':'')+'" data-detail-tab="'+id+'">'+label+(id==='artifacts'?' · '+(t.artifacts?.length||0):'')+'</button>').join('')+'</div>'+referencePanel(t)+content+'</section>';
+  const attention=taskAttention(t);
+  const notice=attention?'<section class="attention-box '+(t.status==='failed'?'attention-error':'')+'" role="status"><div class="attention-mark">!</div><div><strong>'+E(attention[0])+'</strong><div class="attention-copy">'+E(attention[1])+'</div><div class="task-controls">'+buttons+'</div></div></section>':'';
+  const progress=cfg?'<div class="task-progress"><span>'+steps.filter(x=>x.status==='pass').length+'/'+steps.length+' этапов</span><span>'+E(w.calls||0)+' / '+E(cfg.max_calls)+' вызовов</span><span>'+Math.ceil((w.active_seconds||0)/60)+' / '+E(cfg.max_minutes)+' мин</span></div>':'';
+  let content=state.detailTab==='timeline'?timeline(t):state.detailTab==='resources'?resourcePanel(t):state.detailTab==='logs'?journalList(t.events||[])+executionPanel(t,id=>nameFor(t,id)):state.detailTab==='artifacts'?referencePanel({...t,attachments:[]})+artifactList(t.artifacts||[]):chatMessage(t);
+  return '<section class="task-detail task-focus"><div class="detail-heading"><div class="row"><button class="back-link" data-close-task>← К задачам</button><div class="meta">'+extra+'</div></div><div class="task-heading-meta"><span class="hint">Задача #'+taskNumber(t)+' · '+E(date(t.created))+'</span>'+workflowTag(t.status)+'</div><h2>'+E(taskTitle(t))+'</h2>'+progress+(notice||'<div class="task-controls">'+buttons+'</div>')+live+'</div><div class="tabs detail-tabs">'+list.map(([id,label])=>'<button class="tab '+(state.detailTab===id?'active':'')+'" data-detail-tab="'+id+'">'+label+(id==='artifacts'?' · '+(t.artifacts?.length||0):'')+'</button>').join('')+'</div>'+content+'</section>';
 }
 const workflowLabels={queued:'В очереди',running:'Выполняется',waiting_approval:'Ожидает согласования',paused:'На паузе',interrupted:'Прервано',done:'Готово',failed:'Ошибка',needs_review:'Требует решения',cancelled:'Отменено',pending:'Ожидает',working:'Исполнение',reviewing:'Проверка',pass:'QA PASS',fail:'QA FAIL'};
 function executionPanel(t, person){const runs=t.executions||[];if(!runs.length)return '';return '<details data-detail="'+t.id+'-executions"><summary>Исполнение кода · '+runs.length+'</summary>'+runs.map(r=>'<div class="workflow-step"><div class="row"><strong>#'+E(r.id)+' · '+E(person(r.agent_id))+' · '+E(r.tool)+'</strong>'+tag(r.status,['passed','completed'].includes(r.status)?'good':'bad')+'</div><div class="hint">'+E(r.duration)+' сек · exit '+E(r.exit_code??'—')+' · тестов '+E(r.test_count)+'</div><pre class="tasktext logs">'+E(r.output)+'</pre></div>').join('')+'</details>'}
@@ -337,22 +364,14 @@ function renderChat(){
 function chatMessage(t){
   const w=t.workflow||{}, steps=w.steps||[], participants=w.participants||{}, metrics=w.metrics||{};
   const person=id=>participants[String(id)]?.name||roleName(id);
-  const control=(name,label,cls='secondary')=>'<button class="'+cls+'" data-chat-action="'+name+'" data-chat-id="'+t.id+'">'+E(label)+'</button>';
-  let buttons='';
-  if(t.status==='waiting_approval')buttons+=control('approve','Согласовать план','primary');
-  if(['paused','interrupted'].includes(t.status))buttons+=control('resume','Продолжить','primary');
-  if(t.mode==='workflow'&&['needs_review','failed','paused','interrupted'].includes(t.status))
-    buttons+=control('extend','Продолжить с новыми лимитами','primary');
-  if(['queued','running'].includes(t.status)&&!t.control)buttons+=control('pause','Пауза после этапа');
-  if(['queued','running','paused','waiting_approval','interrupted'].includes(t.status)&&t.control!=='cancel')buttons+=control('cancel','Отменить');
-  let s='<article class="chat-message"><div class="chat-user panel"><div class="row"><strong>Вы</strong><span class="hint">'+E(new Date(t.created*1000).toLocaleString())+'</span></div><div class="tasktext">'+E(t.prompt)+'</div></div><div class="panel chat-response"><div class="row"><h3>'+E(person(t.agent_id))+' · '+(t.mode==='workflow'?'Поручение':t.mode==='game'?'Godot':t.mode==='direct'?'Прямое поручение':'Обсуждение')+'</h3>'+workflowTag(t.status)+'</div>';
+  let s='<article class="chat-message"><details class="task-brief" data-detail="'+t.id+'-brief" '+(t.status==='waiting_approval'?'open':'')+'><summary>Исходное поручение'+(t.attachments?.length?' · '+t.attachments.length+' референс(а)':'')+'</summary><div class="tasktext">'+E(t.prompt)+'</div>'+referencePanel({...t,outputs:[]})+'</details><div class="chat-response">'+referencePanel({...t,attachments:[]});
   if(t.mode==='workflow'&&t.status==='running'&&w.phase==='plan')s+='<p class="hint">Руководитель формирует план…</p>';
   if(t.control&&t.status==='running')s+='<p class="hint">Запрошена '+(t.control==='pause'?'пауза':'отмена')+' — после текущего этапа.</p>';
   if(steps.length){
     const progress=steps.filter(x=>x.status==='pass').length;
     s+='<div class="section-title"><h3>План и результаты</h3>'+tag(progress+' / '+steps.length+' QA PASS')+'</div><div class="workflow-steps">';
     for(const [i,step] of steps.entries()){
-      s+='<div class="workflow-step"><div class="row"><h3>'+E(step.title)+'</h3>'+workflowTag(step.status)+'</div><div class="hint">'+E(person(step.agent_id))+(step.depends_on.length?' · зависит от '+E(step.depends_on.join(', ')):'')+'</div><p class="tasktext">'+E(step.task)+'</p><div class="hint">Критерии: '+E(step.criteria)+'</div>';
+      s+='<details class="workflow-step step-compact" data-detail="'+t.id+'-step-'+i+'" '+(t.status==='waiting_approval'?'open':'')+'><summary><span class="step-title">'+E(step.title)+'<small>'+E(person(step.agent_id))+'</small></span>'+workflowTag(step.status)+'</summary><div class="hint">'+E(person(step.agent_id))+(step.depends_on.length?' · зависит от '+E(step.depends_on.join(', ')):'')+'</div><p class="tasktext">'+E(step.task)+'</p><div class="hint">Критерии: '+E(step.criteria)+'</div>';
       for(const [a,attempt] of step.attempts.entries()){
         s+='<details data-detail="'+t.id+'-'+i+'-'+a+'"><summary>Попытка '+(a+1)+(attempt.review?' · QA '+E(attempt.review.verdict):'')+'</summary>';
         if(attempt.work)s+='<div class="tasktext work-result">'+E(attempt.work)+'</div>';
@@ -361,18 +380,11 @@ function chatMessage(t){
         if(attempt.review)s+='<div class="qa-result '+(attempt.review.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>QA '+E(attempt.review.verdict)+'</strong><div class="tasktext">'+E(attempt.review.feedback)+'</div></div>';
         s+='</details>';
       }
-      s+='</div>';
+      s+='</details>';
     }
     s+='</div>';
   }
-  if(t.status==='needs_review'){
-    const failed=steps.find(x=>x.status==='fail');
-    const latest=failed?.attempts?.[failed.attempts.length-1]?.review;
-    s+='<div class="notice"><strong>Лимит попыток достигнут'+(failed?': '+E(failed.title):'')+'</strong><p>Результат не принят QA. Продолжите это поручение — утверждённые этапы не повторятся.</p>'+
-      (latest?.feedback?'<div class="tasktext">'+E(latest.feedback.slice(0,800))+(latest.feedback.length>800?'…':'')+'</div>':'')+'</div>';
-  }
-  if(t.status==='failed'&&w.error)s+='<p class="error">'+E(w.error)+'</p>';
-  if(t.result){if(t.mode!=='workflow')s+='<div class="tasktext">'+E(t.result)+'</div>';else s+='<details data-detail="'+t.id+'-report"><summary>Итоговый отчёт</summary><div class="tasktext">'+E(t.result)+'</div></details>';}
+  if(t.result&&t.status==='done'){s+='<section class="result-body"><h3>Итоговый результат</h3><div class="tasktext">'+E(t.result)+'</div></section>';}else if(t.result)s+='<details data-detail="'+t.id+'-report"><summary>Сохранённый отчёт</summary><div class="tasktext">'+E(t.result)+'</div></details>';
 
   return s+'</div></article>';
 }
@@ -386,17 +398,23 @@ function teamModal(){
   openModal('Команда проекта','<label>Руководитель</label><select name="leader_id">'+options(lead)+'</select><label>Независимый QA</label><select name="reviewer_id"><option value="0">Не назначен (только обсуждение)</option>'+options(qa)+'</select>'+limits('max_rounds','Максимум попыток на этап',[1,2,3,5,8,12],cfg.max_rounds||2,'')+limits('max_calls','Лимит вызовов модели',[12,24,36,48,72,96,120],cfg.max_calls||24,'')+limits('max_minutes','Лимит активного времени',[5,10,20,40,60,90,120,180],cfg.max_minutes||20,'мин')+'<label class="check"><input type="checkbox" name="approval" '+(cfg.approval===0?'':'checked')+'> Согласовывать план перед исполнением</label><label class="check"><input type="checkbox" name="require_tests" '+(!hasCap('python')?'disabled ':'')+(cfg.require_tests?'checked':'')+'> Требовать реальные Python-тесты для каждого этапа</label><label class="check"><input type="checkbox" name="require_godot" '+(!hasCap('godot')?'disabled ':'')+(cfg.require_godot?'checked':'')+'> Требовать Godot-тесты для каждого программного этапа</label><p class="hint">Выберите один режим QA. Интернет-ресерч включается отдельно для нужных агентов в их инструментах.</p>', async d=>{await api('/api/projects/'+state.id+'/team',{...d,approval:d.approval==='on',require_tests:d.require_tests==='on',require_godot:d.require_godot==='on'});state.tab='chat';if(!Number(d.reviewer_id))state.chatMode='discussion'});
 }
 function extendModal(id){
-  const task=state.chats.find(x=>x.id===id);if(!task?.workflow)return;
-  const cfg=task.workflow.config;
-  const options=(name,label,values,remaining,preferred)=>{
-    const allowed=[...new Set(values.map(x=>Math.max(0,Math.min(x,remaining))))].sort((a,b)=>a-b);
-    const chosen=Math.min(preferred,Math.max(0,remaining));
-    return '<label>'+E(label)+'</label><select name="'+name+'">'+allowed.map(x=>'<option value="'+x+'" '+(x===chosen?'selected':'')+'>'+x+'</option>').join('')+'</select>';
-  };
-  openModal('Продолжить поручение','<p class="hint">План, принятые этапы и предыдущие ответы сохранятся. Дополнительные лимиты применяются только к этому поручению.</p>'+options('rounds','Дополнительные попытки на этап',[0,1,2,3,5],12-cfg.max_rounds,2)+options('calls','Дополнительные вызовы модели',[0,12,24,48],120-cfg.max_calls,24)+options('minutes','Дополнительное активное время, мин',[0,10,20,40,60],180-cfg.max_minutes,20)+area('Что уточнить исполнителю (необязательно)','note','Например: ограничь ответ рабочим кодом'),async d=>{await api('/api/projects/'+state.id+'/chat/'+id+'/extend',d)},'Продолжить');
+  const task=state.detail?.id===id?state.detail:state.chats.find(x=>x.id===id);if(!task?.workflow)return;
+  const w=task.workflow,cfg=w.config;
+  const options=(name,label,values,preferred)=>'<label>'+E(label)+'</label><select name="'+name+'">'+values.map(x=>'<option value="'+x+'" '+(x===preferred?'selected':'')+'>'+x+'</option>').join('')+'</select>';
+  openModal('Увеличить лимиты','<p class="hint">Добавляет ресурс к текущему поручению. Уже принятые этапы и история сохранятся. Сейчас использовано '+E(w.calls||0)+' из '+E(cfg.max_calls)+' вызовов.</p>'+options('rounds','Дополнительные попытки на этап',[0,1,2,3,5,8,12],2)+options('calls','Дополнительные вызовы модели',[0,12,24,48,72,120],24)+options('minutes','Дополнительное активное время, мин',[0,10,20,40,60,120,180],20)+area('Что уточнить исполнителю (необязательно)','note','Например: ограничь ответ рабочим кодом'),async d=>{await api('/api/projects/'+state.id+'/chat/'+id+'/extend',d)},'Продолжить');
 }
 async function chatControl(id,action){
   if(action==='extend'){extendModal(id);return}
+  if(action==='restart'){
+    openModal('Начать заново','<p class="notice">Будет создано новое поручение с тем же ТЗ и референсами, текущими настройками команды и новым планом. Старые отчёты и файлы останутся. Изменения в репозитории не откатываются.</p>',async()=>{const r=await api('/api/projects/'+state.id+'/chat/'+id+'/restart',{});state.selected=r.id;state.detailTab='overview';state.archive=false},'Начать заново');return;
+  }
+  if(action==='resume'){
+    const w=state.detail?.workflow,cfg=w?.config;
+    const pending=w?.steps?.find(x=>x.status!=='pass');
+    const renew=cfg&&((w.calls||0)>=cfg.max_calls||(w.active_seconds||0)>=cfg.max_minutes*60||(pending?.attempts?.length>=cfg.max_rounds&&pending.attempts.at(-1)?.review));
+    if(w?.attention==='user_action'){openModal('Ответ команде','<p class="notice">'+E(taskAttention(state.detail)?.[1])+'</p><p class="hint">После отправки команда продолжит этап. Исчерпанные лимиты будут пополнены стандартной порцией.</p>'+area('Ваш ответ или описание выполненного действия','note','Уточните требования или укажите, что уже сделано'),async d=>{if(!d.note.trim())throw Error('Укажите ответ или выполненное действие');await api('/api/projects/'+state.id+'/chat/'+id+'/resume',d)},'Продолжить');return}
+    if(renew&&!window.confirm('Продолжить с сохранённого этапа? Исчерпанные лимиты будут пополнены: до +2 попыток, +24 вызовов и +20 мин (только исчерпанные).'))return;
+  }
   if(action==='cancel'&&!window.confirm('Отменить поручение? Завершённые результаты сохранятся.'))return;
   try{await api('/api/projects/'+state.id+'/chat/'+id+'/'+action,{});await refresh()}catch(e){toast(e.message)}
 }
@@ -417,7 +435,7 @@ document.addEventListener('submit',async e=>{
   const pid=state.id;state.chatBusy=true;render();
   try{
     const refs=await encodeReferences(state.chatRefs);const task=await api('/api/projects/'+pid+'/chat',{mode:state.chatMode,prompt:state.chatDraft,attachments:refs});
-    if(state.id===pid){state.selected=task.id;state.detailTab='overview';state.chatDraft='';state.chatRefs=[];state.visionHint='';await refresh()}
+    if(state.id===pid){state.selected=task.id;state.detailTab='overview';state.chatDraft='';state.chatRefs=[];state.visionHint='';await refresh();window.scrollTo(0,0)}
   }catch(err){toast(err.message)}finally{state.chatBusy=false;render()}
 });
 function renderSystem(){let h=state.status?.hardware||{},m=localStatus(), gpu=h.gpus?.[0];$('#content').innerHTML='<div class="topline"><div><h1>Система и модели</h1><p class="muted">Локальные ресурсы и совместимость моделей.</p></div><button class="primary" data-act="pull">+ Загрузить модель</button></div><div class="grid"><article class="panel"><div class="muted">Видеокарта</div><h3>'+E(gpu?.name||'NVIDIA GPU не обнаружена')+'</h3><div class="numbers">'+fmt(gpu?.free)+'</div><div class="hint">Свободно из '+fmt(gpu?.total)+'</div></article><article class="panel"><div class="muted">Оперативная память</div><div class="numbers">'+fmt(h.ram_available)+'</div><div class="hint">Доступно из '+fmt(h.ram_total)+'</div></article><article class="panel"><div class="muted">Процессор</div><h3>'+E(h.cpu||'—')+'</h3><div class="hint">Диск: '+fmt(h.disk_free)+' свободно</div></article></div><div class="section-title"><h2>Локальные модели</h2>'+tag(m.online?'Ollama online':'Ollama offline',m.online?'good':'warn')+'</div>'+(!m.online?'<div class="notice">Запустите локальный сервис Ollama (127.0.0.1:'+E(state.status?.ollama_port||11434)+'). Интерфейс работает и без него, но задачи выполнить нельзя.</div>':'')+'<article class="panel tablewrap"><table><thead><tr><th>Модель</th><th>Веса</th><th>Оценка при 16K</th><th>Совместимость</th></tr></thead><tbody>'+m.models.map(x=>{let [c,t,v]=compat(x.size);return '<tr><td>'+E(x.name)+'</td><td>'+fmt(x.size)+'</td><td>'+fmt(v)+'</td><td>'+tag(t,c)+'</td></tr>'}).join('')+(!m.models.length?'<tr><td colspan="4" class="muted">Нет доступных локальных моделей.</td></tr>':'')+'</tbody></table></article><p class="hint">Оценка приблизительная: размер весов + резерв под контекст и служебную память. Реальная загрузка зависит от архитектуры, квантизации и Ollama. Совместимость команды рассчитана для последовательного исполнения, а не суммы всех моделей.</p><div class="section-title"><h2>Запущенные модели</h2></div><article class="panel"><pre class="tasktext">'+E(m.running?.map(x=>x.name+' · VRAM '+fmt(x.size_vram)+' / '+fmt(x.size)).join('\n')||'Нет загруженных моделей')+'</pre></article><div class="section-title"><h2>Исполнитель кода</h2>'+tag(state.status?.runner?.installed?'Bubblewrap установлен':'Недоступен',state.status?.runner?.installed?'good':'warn')+'</div><article class="panel"><p class="hint">'+E(state.status?.runner?.installed?'Python / unittest · изоляция сети и файлов · до 30 секунд. Работоспособность проверяется при запуске.':'Для включения выполните ./install.sh --no-model в папке RootWasp.')+'</p><button class="secondary" data-act="check-runner" '+(state.runnerBusy?'disabled':'')+'>'+(state.runnerBusy?'Проверяем…':'Проверить песочницу')+'</button>'+(state.runnerCheck?'<div class="tasktext">'+tag(state.runnerCheck.status,state.runnerCheck.status==='passed'?'good':'bad')+' '+E(state.runnerCheck.test_count)+' тест(ов)<pre class="logs">'+E(state.runnerCheck.output)+'</pre></div>':'')+'</article>'+updatePanel()}
@@ -469,7 +487,7 @@ function environmentFields(env={profile:'general',capabilities:[]}){
 function bindEnvironmentFields(){const f=$('#modal-form');f.elements.profile.addEventListener('change',()=>{$('#custom-capabilities').hidden=f.elements.profile.value!=='custom'})}
 function projectModal(){openModal('Новый проект',field('Название','name','Новый проект')+area('Описание','description','Цели и контекст проекта')+environmentFields()+'<label>Импорт существующего проекта (необязательно)</label><input name="import_path" placeholder="/home/user/projects/game"><p class="hint">При указании пути создаётся отдельная копия и предлагается окружение по результатам сканирования.</p><label class="check"><input type="checkbox" name="create_workspace" checked>Создать отдельную рабочую папку с шаблоном (снимите для подключения GitHub)</label>',async d=>{let r=await api('/api/projects',{name:d.name,description:d.description,environment:{profile:d.profile,capabilities:d.capabilities},create_workspace:d.create_workspace==='on'&&!d.import_path,import_path:d.import_path});state.id=r.id;state.game=null;state.envInfo=null;state.selected=null;state.detail=null;state.tab='environment';state.chatDraft='';state.chatRefs=[];state.visionHint='';state.team=null;state.chats=[]},'Создать');bindEnvironmentFields()}
 function environmentModal(){openModal('Настроить окружение',environmentFields(current().environment)+'<p class="hint">Остановите активные задачи перед изменением профиля. Если команда требует тесты отключаемого движка, сначала измените требования QA.</p>',async d=>{await api('/api/projects/'+state.id+'/environment',{profile:d.profile,capabilities:d.capabilities});state.game=null;state.envInfo=null;state.tab='environment'});bindEnvironmentFields()}
-function agentModal(id){if(!current())return;const a=state.agents.find(x=>x.id===id);let models=localStatus().models.map(m=>m.name);if(a&&!models.includes(a.model))models.push(a.model);const saved=a?JSON.parse(a.tools):[];openModal(a?'Настройка агента':'Новый агент',field('Имя','name','Исполнитель',a?.name||'')+field('Роль','role','Специалист проекта',a?.role||'')+(models.length?'<label>Локальная модель</label><select name="model">'+models.map(m=>'<option '+(a?.model===m?'selected':'')+'>'+E(m)+'</option>').join('')+'</select>':field('Тег локальной модели','model','qwen3.5:9b-q4_K_M',a?.model||''))+'<label>Контекст</label><select name="context">'+[4096,8192,16384,32768,65536].map(n=>'<option value="'+n+'" '+(n===(a?.context||16384)?'selected':'')+'>'+n/1024+'K</option>').join('')+'</select><div id="compat" class="hint"></div><label>Инструкции</label><textarea name="prompt" placeholder="Что агент должен делать?">'+E(a?.prompt||'')+'</textarea><label>Инструменты</label>'+[['list','Список файлов проекта'],['read','Чтение файлов проекта'],['write','Запись в управляемый клон'],...adapterCatalog().map(x=>[x.permission,x.permission_label]),['research','Интернет-ресерч (публичный HTTPS, запросы видны внешнему поисковику)'],['delegate','Делегировать другим агентам проекта']].filter(([id])=>permissionAllowed(id)).map(([id,l])=>'<label class="check"><input type="checkbox" name="tool" value="'+id+'" '+(saved.includes(id)?'checked':'')+'>'+l+'</label>').join(''),async d=>api('/api/projects/'+state.id+'/agents'+(a?'/'+a.id:''),{...d,tools:[...d.tools,...saved.filter(t=>!permissionAllowed(t))]}));const form=$('#modal-form'), update=()=>{let [c,t,v]=modelInfo(form.elements.model.value,Number(form.elements.context.value));$('#compat').innerHTML=tag(t,c)+' '+(v?'Оценка '+fmt(v):'Сначала загрузите модель')};form.elements.model.addEventListener('change',update);form.elements.context.addEventListener('change',update);update()}
+function agentModal(id){if(!current())return;const a=state.agents.find(x=>x.id===id);let models=localStatus().models.map(m=>m.name);if(a&&!models.includes(a.model))models.push(a.model);const saved=a?JSON.parse(a.tools):[];openModal(a?'Настройка агента':'Новый агент',field('Имя','name','Исполнитель',a?.name||'')+field('Роль','role','Специалист проекта',a?.role||'')+(models.length?'<label>Локальная модель</label><select name="model">'+models.map(m=>'<option '+(a?.model===m?'selected':'')+'>'+E(m)+'</option>').join('')+'</select>':field('Тег локальной модели','model','qwen3.5:9b-q4_K_M',a?.model||''))+'<label>Контекст</label><select name="context">'+[4096,8192,16384,32768,65536].map(n=>'<option value="'+n+'" '+(n===(a?.context||16384)?'selected':'')+'>'+n/1024+'K</option>').join('')+'</select><div id="compat" class="hint"></div><label>Инструкции</label><textarea name="prompt" placeholder="Что агент должен делать?">'+E(a?.prompt||'')+'</textarea><label>Инструменты</label>'+[['list','Список файлов проекта'],['read','Чтение файлов проекта'],['write','Запись и редактирование файлов проекта · сохранение артефактов'],...adapterCatalog().map(x=>[x.permission,x.permission_label]),['research','Интернет-ресерч (публичный HTTPS, запросы видны внешнему поисковику)'],['delegate','Делегировать другим агентам проекта']].filter(([id])=>permissionAllowed(id)).map(([id,l])=>'<label class="check"><input type="checkbox" name="tool" value="'+id+'" '+(saved.includes(id)?'checked':'')+'>'+l+'</label>').join(''),async d=>api('/api/projects/'+state.id+'/agents'+(a?'/'+a.id:''),{...d,tools:[...d.tools,...saved.filter(t=>!permissionAllowed(t))]}));const form=$('#modal-form'), update=()=>{let [c,t,v]=modelInfo(form.elements.model.value,Number(form.elements.context.value));$('#compat').innerHTML=tag(t,c)+' '+(v?'Оценка '+fmt(v):'Сначала загрузите модель')};form.elements.model.addEventListener('change',update);form.elements.context.addEventListener('change',update);update()}
 function taskModal(id){if(!state.agents.length){toast('Сначала создайте агента');return}openModal('Новое поручение','<label>Агент</label><select name="agent_id">'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===id?'selected':'')+'>'+E(a.name)+'</option>').join('')+'</select>'+area('Задача','prompt','Опишите цель и критерии готовности.')+refFields(),async d=>{const r=await api('/api/projects/'+state.id+'/tasks',{agent_id:d.agent_id,prompt:d.prompt,attachments:await encodeReferences(d.references)});state.selected=r.id;state.detailTab='overview';state.tab='tasks';state.archive=false},'Запустить')}
 function repoModal(local){openModal(local?'Подключить локальный Git':'Подключить GitHub',local?field('Путь к локальной копии','path','/home/user/projects/game'):'<p class="hint">Публичный HTTPS-репозиторий. Приватный можно подключить из локальной копии.</p>'+field('URL репозитория','url','https://github.com/owner/repo'),async d=>{await api('/api/projects/'+state.id+'/repo',{...d,mode:local?'local':'github'});state.tab='environment'},'Подключить')}
 function pullModal(){openModal('Загрузить локальную модель',field('Тег Ollama','model','qwen3.5:9b-q4_K_M')+'<p class="hint">Загрузка требует интернет-доступа. После загрузки инференс локальный. Операция может занять несколько минут.</p>', d=>api('/api/pull',d),'Загрузить')}
@@ -477,7 +495,7 @@ $('#modal-form').addEventListener('submit',async e=>{e.preventDefault();if(busy)
 $('#close-modal').onclick=$('#cancel-modal').onclick=()=>{if(!busy)$('#modal').close()};$('#modal').addEventListener('cancel',e=>{if(busy)e.preventDefault()});
 $('#check-updates').onclick=checkUpdates;$('#new-project').onclick=projectModal;$('#settings').onclick=()=>{state.tab='system';render()};$('#refresh').onclick=()=>refresh().catch(e=>toast(e.message));
 async function selectTab(tab){
-  state.tab=tab;state.search='';state.gameSearch='';state.game=null;state.envInfo=null;state.scan=null;
+  state.tab=tab;state.selected=null;state.detail=null;state.detailTab='overview';state.search='';state.gameSearch='';state.game=null;state.envInfo=null;state.scan=null;
   if(state.id&&tab!=='trash'&&tab!=='system')await loadProject(state.id,true);
   render();window.scrollTo(0,0);
 }
@@ -504,7 +522,7 @@ document.addEventListener('click',async e=>{
   if(b.dataset.project){state.id=Number(b.dataset.project);state.game=null;state.envInfo=null;state.scan=null;state.gameSearch='';state.tab='chat';state.selected=null;state.detail=null;state.detailTab='overview';state.chatDraft='';state.chatRefs=[];state.visionHint='';state.chatMode='workflow';state.team=null;state.agents=[];state.tasks=[];state.archive=false;render();await refresh();window.scrollTo(0,0);return}
   if(b.dataset.tab){await selectTab(b.dataset.tab);return}
   if(b.dataset.openTask){state.selected=Number(b.dataset.openTask);state.detailTab=b.dataset.taskTab||'overview';if(!['chat','tasks'].includes(state.tab))state.tab='tasks';await loadProject(state.id);render();document.querySelector('.task-detail')?.scrollIntoView({block:'start'});return}
-  if(b.hasAttribute('data-close-task')){state.selected=null;state.detail=null;if(state.tab==='chat')state.tab='tasks';render();return}
+  if(b.hasAttribute('data-close-task')){state.selected=null;state.detail=null;state.tab='tasks';render();window.scrollTo(0,0);return}
   if(b.dataset.detailTab){state.detailTab=b.dataset.detailTab;render();return}
   if(b.dataset.archiveView){state.archive=b.dataset.archiveView==='1';state.selected=null;state.detail=null;render();return}
   if(b.dataset.archive||b.dataset.unarchive){const id=Number(b.dataset.archive||b.dataset.unarchive);await api('/api/projects/'+state.id+'/tasks/'+id+'/'+(b.dataset.archive?'archive':'unarchive'),{});if(state.selected===id){state.selected=null;state.detail=null}await loadProject(state.id);render();return}
