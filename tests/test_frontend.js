@@ -75,3 +75,14 @@ vm.runInContext("state.detail={...state.detail,status:'running',events:[{id:1,ki
 assert.equal((node('#content').innerHTML.match(/class="flow-node /g)||[]).length,3);
 assert.match(node('#content').innerHTML,/flow-chain/);
 assert.match(node('#content').innerHTML,/flow-edge-live/);
+
+const md=vm.runInContext('markdown("# Heading\\n\\n**bold** and [unsafe](javascript:alert)\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |\\n\\n<script>alert(1)</script>")',context);
+assert.match(md,/<h2>Heading<\/h2>/);assert.match(md,/<strong>bold<\/strong>/);
+assert.match(md,/<table>/);assert.doesNotMatch(md,/<script>|href="javascript:/);assert.match(md,/&lt;script&gt;/);
+vm.runInContext("state.detailTab='overview';state.detail={...state.detail,status:'done',title:'Редактируемое название',parent:{id:5,project_number:4},deliverables:[{name:'logo.svg',kind:'project',available:true,verified:true,size:12,artifact_id:2}],result:'# Итог\\n**Сохранён файл**'};render()",context);
+assert.match(node('#content').innerHTML,/Редактируемое название/);
+assert.match(node('#content').innerHTML,/data-rename-task=/);
+assert.match(node('#content').innerHTML,/data-follow-task=/);
+assert.match(node('#content').innerHTML,/data-open-results=/);
+assert.match(node('#content').innerHTML,/artifacts\/2\/download/);
+assert.match(node('#content').innerHTML,/Поручение #4/);

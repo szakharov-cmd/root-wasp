@@ -30,6 +30,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(workspace.artifacts(server,self.other),[])
         with self.assertRaises(ValueError):workspace.get_artifact(server,self.other,items[0]["id"])
 
+    def test_actual_outputs_snapshot_and_missing(self):
+        import deliverables
+        root=server.DATA/"repos"/str(self.pid);root.mkdir()
+        server.execute("update projects set repo=? where id=?",(str(root),self.pid))
+        path=root/"logo.svg";path.write_text("<svg/>")
+        server.artifact(self.tid,"file:1:logo.svg","logo.svg","file","<svg/>",self.aid)
+        server.artifact(self.tid,"report","result.md","report","I made a PNG",self.aid)
+        server.artifact(self.tid,"saved:1","notes.md","deliverable","notes",self.aid)
+        task=server.one("select * from tasks where id=?",(self.tid,))
+        self.assertEqual(deliverables.missing(server,task,["logo.svg","image.png"]),["image.png"])
+        names={x["name"]:x for x in deliverables.collect(server,self.pid,self.tid)}
+        self.assertEqual(set(names),{"logo.svg","notes.md"})
+        self.assertTrue(names["logo.svg"]["verified"])
+        path.write_text("changed")
+        self.assertEqual(deliverables.missing(server,task,["logo.svg"]),["logo.svg"])
+        self.assertTrue(deliverables.collect(server,self.pid,self.tid)[1]["available"])
+        with patch("repositories.open_path",side_effect=lambda p:{"path":str(p),"requested":True}):
+            folder=pathlib.Path(deliverables.open_folder(server,self.pid,self.tid)["path"])
+        self.assertTrue(any(p.read_text()=="<svg/>" for p in folder.iterdir()))
+        with self.assertRaises(ValueError):deliverables.collect(server,self.other,self.tid)
+
     def test_archive_and_trash_are_reversible(self):
         workspace.archive(server,self.pid,self.tid,True)
         self.assertEqual(workspace.list_tasks(server,self.pid)[0]["archived"],1)
@@ -105,6 +126,9 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(r.read(),b"download me")
                 self.assertIn("attachment",r.headers["Content-Disposition"])
             with self.assertRaises(urllib.error.HTTPError):req(f"/api/projects/{self.other}/artifacts/{aid}")
+            with req(base+f"/tasks/{self.tid}/rename",{"title":"Updated title"}) as r:self.assertEqual(json.load(r)["title"],"Updated title")
+            with req(base+"/workspace") as r:self.assertEqual(json.load(r)[0]["title"],"Updated title")
+            with self.assertRaises(urllib.error.HTTPError):req(f"/api/projects/{self.other}/tasks/{self.tid}/rename",{"title":"Other"})
             with req(base+f"/tasks/{self.tid}/archive",{}) as r:self.assertEqual(r.status,200)
             with req(base+"/trash",{}) as r:self.assertEqual(r.status,200)
             with self.assertRaises(urllib.error.HTTPError):req(base+"/workspace")

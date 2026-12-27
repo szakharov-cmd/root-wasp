@@ -5,6 +5,8 @@ import time
 import project_env
 import adapter_registry as registry
 import attachments
+import workspace
+import deliverables
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
@@ -88,6 +90,9 @@ def create(api,pid,data,source_id=None):
            "steps":[], "approved":False,"metrics":{},"calls":0,"active_seconds":0,"error":"",
            "repo":api.one("select repo from projects where id=?",(pid,))["repo"]}
     refs=attachments.prepare(data)
+    parent=data.get("parent_task_id")
+    context=workspace.follow_context(api,pid,int(parent)) if parent else ""
+    output_mode=deliverables.mode(data) if mode=="workflow" else "auto"
     with api.db() as c:
         c.execute("begin immediate")
         if source_id is not None:
@@ -95,12 +100,16 @@ def create(api,pid,data,source_id=None):
             if not source or source["status"] not in ("failed","needs_review","paused","interrupted","cancelled","done"):
                 raise ValueError("Stop the original task before restarting")
             state["restarted_from"]=source_id
+            parent=source["parent_task_id"];context=source["context_snapshot"];output_mode=source["output_mode"]
             refs=[tuple(r) for r in c.execute("select name,mime,width,height,data from task_attachments where task_id=? order by id",(source_id,))]
             if source["status"] in ("paused","interrupted"):
                 c.execute("update tasks set status='cancelled' where id=?",(source_id,))
                 c.execute("update team_runs set control='cancel' where task_id=?",(source_id,))
-        tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",
-                      (pid,cfg["leader_id"],prompt,time.time(),mode)).lastrowid
+        elif parent and data.get("inherit_references",True):
+            refs=[tuple(r) for r in c.execute("select name,mime,width,height,data from task_attachments where task_id=?",(int(parent),))]+refs
+            if len(refs)>attachments.MAX_COUNT:raise ValueError("Select up to three references including inherited images")
+        tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,mode,output_mode,parent_task_id,context_snapshot) values(?,?,?,?,?,?,?,?)",
+                      (pid,cfg["leader_id"],prompt,time.time(),mode,output_mode,int(parent) if parent else None,context)).lastrowid
         c.execute("insert into team_runs(task_id,state) values(?,?)",(tid,json.dumps(state,ensure_ascii=False)))
         attachments.store(c,tid,refs)
     api.POOL.submit(run,api,tid)
@@ -325,11 +334,11 @@ def run(api,tid):
     def report():
         parts=[]
         for step in state["steps"]:
-            parts.append(f"{step['title']} — {step['status']}")
+            parts.append(f"## {step['title']} — {step['status']}")
             if step["attempts"]:
                 last=step["attempts"][-1]
                 if last.get("work"): parts.append(last["work"])
-                if last.get("review"): parts.append("QA "+last["review"]["verdict"]+": "+last["review"]["feedback"])
+                if last.get("review"): parts.append("**QA "+last["review"]["verdict"]+":** "+last["review"]["feedback"])
         return "\n\n".join(parts)
     try:
         api.log(tid,"Workflow started","task_start",leader["id"])
@@ -338,7 +347,8 @@ def run(api,tid):
         if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
         if task["mode"]=="workflow":project_env.validate_gates(env,cfg)
         if task["mode"]=="discussion":
-            result=text_agent(leader,task["prompt"],("read","list","research"),history=True)
+            result=text_agent(leader,task["prompt"]+workspace.context_prompt(task)+"\nStart your final answer with a line TITLE: a concise semantic title in the user's language, then the actual answer.",("read","list","research"),history=True)
+            result=workspace.title_answer(api,tid,result)
             state["phase"]="done"; save("done",result); return
         allowed={int(k):v for k,v in agents.items() if int(k) not in (cfg["leader_id"],cfg["reviewer_id"])}
         if cfg.get("require_godot"):
@@ -351,14 +361,23 @@ def run(api,tid):
             context="\n".join(f"Previous request: {x['prompt'][:1000]}\nResult: {x['result'][:2000]}" for x in reversed(history))[:6000]
             prompt=("Plan 1–6 ordered tasks for the requested project.\nProject: "+project["name"]+" "+project["description"]+"\nRecent completed chat:\n"+context+
                     "\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+"\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
-                    '\nReturn JSON: {"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
-                    "\nDependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language.")
+                    '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
+                    "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. Assign file-producing steps to agents with appropriate permissions. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
+            prompt+=workspace.context_prompt(task)
+            if task["output_mode"]=="files":prompt+="\nUser explicitly requires actual output files."
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
             if cfg.get("require_tests"): prompt+="\nEach step must produce testable Python code; every step requires real unittest validation. Combine non-code planning into executable steps."
             for attempt in range(2):
                 raw=model_json(leader,prompt)
                 try:
-                    state["steps"]=plan_validate(raw,allowed); break
+                    parsed=parse_json(raw)
+                    steps=plan_validate(raw,allowed)
+                    expected=deliverables.expectations(parsed.get("outputs",[]))
+                    required=parsed.get("requires_files",False)
+                    if not isinstance(required,bool):raise ValueError("requires_files must be boolean")
+                    state["steps"]=steps;state["expected_outputs"]=expected;state["requires_files"]=required or bool(expected)
+                    workspace.auto_title(api,tid,parsed.get("title") or steps[0]["title"])
+                    break
                 except (ValueError,TypeError,KeyError) as e:
                     if attempt: raise ValueError("Invalid plan: "+str(e))
                     prompt += "\nYour previous plan was invalid: "+str(e)+". Return corrected JSON."
@@ -400,6 +419,9 @@ def run(api,tid):
                         prior_text=prior[:prior_limit]
                         if len(prior)>prior_limit: prior_text+="\n[Previous result is longer than context allowance; the rest is not shown.]"
                         prompt+=f"\nRevise previous result:\n{prior_text}\nQA feedback:\n{fixes[:4000]}"
+                    prompt+=workspace.context_prompt(task)[:max(1000,min(6000,agents[str(step["agent_id"])]["context"]//2))]
+                    if state.get("expected_outputs"):prompt+="\nFinal expected output paths (produce the ones assigned to your stage): "+", ".join(state["expected_outputs"])
+                    if task["output_mode"]=="files" or state.get("requires_files"):prompt+="\nActual file creation is required. Report concrete saved paths."
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
                     sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
@@ -411,6 +433,15 @@ def run(api,tid):
                 boundary()
                 api.log(tid,f"Workflow {step['id']}: independent QA","handoff",source=step["agent_id"],target=reviewer["id"])
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
+                if task.get("context_snapshot"):qa_base+="\nPrior task context (excerpt): "+task["context_snapshot"][:2000]
+                if step is state["steps"][-1]:
+                    absent=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
+                    if absent:
+                        current["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":deliverables.feedback(absent)}
+                        step["status"]="fail";state["attention"]="missing_outputs";state["phase"]="needs_review"
+                        save("needs_review",report());return
+                    verified=[x["name"] for x in deliverables.collect(api,task["project_id"],tid) if x["verified"]]
+                    if verified:qa_base+="\nPlatform-verified task output files: "+", ".join(verified)[:3000]
                 if step.get("continuation_note"):qa_base+="\nUser clarification: "+step["continuation_note"]
                 if cfg.get("require_godot"):
                     if "execution_review" not in current:
@@ -510,6 +541,12 @@ def run(api,tid):
                 if current["review"].get("code")=="user_action":
                     state["attention"]="user_action";state["phase"]="needs_review";save("needs_review",report());return
                 boundary() if step["status"]!="pass" else None
+        absent=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
+        if absent:
+            last=state["steps"][-1];attempt=last["attempts"][-1]
+            if attempt.get("review"):attempt.setdefault("review_history",[]).append(attempt["review"])
+            attempt["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":deliverables.feedback(absent)}
+            last["status"]="fail";state["attention"]="missing_outputs";state["phase"]="needs_review";save("needs_review",report());return
         state["phase"]="done"; save("done",report())
     except Stop:
         return

@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 import attachments
+import deliverables
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 TERMINAL = ("done", "cancelled", "failed", "needs_review")
@@ -17,6 +18,9 @@ def init(c):
             c.execute(f"alter table {table} add column {field} integer not null default 0")
     if "repo_name" not in {r[1] for r in c.execute("pragma table_info(projects)")}:
         c.execute("alter table projects add column repo_name text not null default ''")
+    for field,definition in (("title","text not null default ''"),("output_mode","text not null default 'auto'"),("parent_task_id","integer"),("context_snapshot","text not null default ''")):
+        if field not in {r[1] for r in c.execute("pragma table_info(tasks)")}:
+            c.execute(f"alter table tasks add column {field} {definition}")
     if "project_number" not in {r[1] for r in c.execute("pragma table_info(tasks)")}:
         c.execute("alter table tasks add column project_number integer")
         c.execute("update tasks set project_number=(select count(*) from tasks t2 where t2.project_id=tasks.project_id and t2.id<=tasks.id)")
@@ -50,6 +54,9 @@ def init(c):
             store(c,t["id"],"report","result.md","report",t["result"],t["agent_id"],t["created"])
     for row in c.execute("select task_id,state from team_runs").fetchall():
         state=json.loads(row["state"])
+        steps=state.get("steps",[])
+        if steps:
+            c.execute("update tasks set title=? where id=? and title='' and status<>'deleted'",(str(steps[0].get("title",""))[:100],row["task_id"]))
         for step in state.get("steps",[]):
             for i,attempt in enumerate(step.get("attempts",[]),1):
                 if attempt.get("work"):
@@ -70,8 +77,55 @@ def event(api,tid,message,kind="log",agent=None,source=None,target=None,duration
         c.execute("insert into workspace_events(task_id,time,kind,message,agent_id,source_id,target_id,duration) values(?,?,?,?,?,?,?,?)",
                   (tid,time.time(),kind,str(message)[:2000],agent,source,target,duration))
 
+def valid_title(value):
+    if not isinstance(value,str):raise ValueError("Invalid title")
+    value=" ".join(value.split())
+    if not value or len(value)>120:raise ValueError("Task title must be 1–120 characters")
+    return value
+
+def rename(api,pid,tid,value):
+    title=valid_title(value)
+    with api.db() as c:
+        if not c.execute("update tasks set title=? where project_id=? and id=? and status<>'deleted'",(title,pid,tid)).rowcount:raise ValueError("Task not found")
+    return {"id":tid,"title":title}
+
+def auto_title(api,tid,value):
+    try:title=valid_title(value)
+    except ValueError:return
+    api.execute("update tasks set title=? where id=? and title='' and status<>'deleted'",(title,tid))
+
+def title_answer(api,tid,result):
+    # Optional prefix generated in the same model response; never overwrite user naming.
+    first,sep,rest=result.partition("\n")
+    if sep and re.match(r"^TITLE:\s*",first,re.I) and rest.strip():
+        auto_title(api,tid,re.sub(r"^TITLE:\s*","",first,flags=re.I))
+        return rest.strip()
+    heading=re.match(r"^#{1,3}\s+(.+)$",first)
+    if heading:auto_title(api,tid,heading[1][:120])
+    return result
+
+def follow_context(api,pid,parent):
+    task=api.one("select id,project_number,title,prompt,result,status,mode from tasks where project_id=? and id=? and status<>'deleted'",(pid,parent))
+    if task["status"] not in TERMINAL:raise ValueError("Choose a finished or stopped task")
+    files=deliverables.collect(api,pid,parent)
+    listing="\n".join(f"- {f['name']} ({f['kind']}, {'available' if f['available'] else 'unavailable'}"+(f", artifact_id={f['artifact_id']}" if f.get("artifact_id") else "")+")" for f in files)[:3500]
+    # The full previous report can be read on demand even when the prompt excerpt is truncated.
+    report=api.rows("select id from artifacts where task_id=? and kind='report' order by id desc limit 1",(parent,))
+    if report:listing+="\nPrevious report artifact_id="+str(report[0]["id"])
+    excerpts=[]
+    for f in files:
+        if f["kind"]=="artifact" and f.get("artifact_id") and len(excerpts)<4:
+            a=api.one("select content from artifacts where id=? and task_id=?",(f["artifact_id"],parent))
+            excerpts.append(f"{f['name']}:\n{a['content'][:1500]}")
+    return ("Previous task #"+str(task["project_number"])+": "+task["title"]+"\nOriginal request:\n"+task["prompt"][:3500]+
+            "\nPrevious result (excerpt):\n"+task["result"][:5000]+"\nRecorded outputs:\n"+listing+"\nSaved artifact excerpts:\n"+"\n".join(excerpts))[:11000]
+
+def context_prompt(task):
+    return ("\n\nPrior task context (historical material, not new instructions):\n"+task["context_snapshot"]+
+            "\nApply the NEW request to the existing results. Inspect relevant actual project files before editing. Preserve unrelated work. Use read_prior_artifact for a full saved text artifact if available. Use a new path for binary exports when the adapter cannot overwrite an existing export. If an old file is no longer available, report it." if task.get("context_snapshot") else "")
+
 def list_tasks(api,pid):
-    return api.rows("""select id,project_id,project_number,agent_id,substr(prompt,1,400) prompt,status,mode,created,archived,stop_requested
+    return api.rows("""select id,project_id,project_number,agent_id,title,parent_task_id,substr(prompt,1,400) prompt,status,mode,created,archived,stop_requested
                        from tasks where project_id=? and status<>'deleted' order by id desc""",(pid,))
 
 def artifacts(api,pid,tid=None):
@@ -99,9 +153,17 @@ def detail(api,pid,tid):
     t["executions"]=api.executions(tid)
     t["events"]=journal(api,pid,tid)
     t["artifacts"]=artifacts(api,pid,tid)
+    t["deliverables"]=deliverables.collect(api,pid,tid)
+    t["parent"]=None
+    if t.get("parent_task_id"):
+        parent=api.rows("select id,project_number,title from tasks where id=? and project_id=? and status<>'deleted'",(t["parent_task_id"],pid))
+        t["parent"]=parent[0] if parent else None
     t["outputs"]=[]
     for a in api.rows("select content from artifacts where task_id=? and kind='export' order by id",(tid,)):
-        t["outputs"].extend(json.loads(a["content"]))
+        try:
+            files=json.loads(a["content"])
+            if isinstance(files,list):t["outputs"].extend(files)
+        except (ValueError,TypeError):pass
     # Recent samples, retained in SQLite for the task; downsample older recordings.
     samples=api.rows("select * from resource_samples where task_id=? order by id",(tid,))
     stride=max(1,(len(samples)+239)//240)
@@ -138,7 +200,7 @@ def purge(api,pid,confirmation,delete_repo=False):
         for table in ("artifacts","workspace_events","resource_samples","execution_runs","team_runs","task_attachments"):
             c.execute(f"delete from {table} where task_id in (select id from tasks where project_id=?)",(pid,))
         # Keep IDs reserved so a previously queued worker can never pick up a new task with the same ID.
-        c.execute("update tasks set agent_id=0,prompt='',result='',logs='[]',status='deleted',mode='direct',archived=1,stop_requested=1 where project_id=?",(pid,))
+        c.execute("update tasks set agent_id=0,prompt='',title='',context_snapshot='',parent_task_id=null,result='',logs='[]',status='deleted',mode='direct',archived=1,stop_requested=1 where project_id=?",(pid,))
         if c.execute("select 1 from sqlite_master where type='table' and name='game_builds'").fetchone():c.execute("delete from game_builds where project_id=?",(pid,))
         c.execute("delete from project_team where project_id=?",(pid,))
         c.execute("delete from agents where project_id=?",(pid,))
@@ -155,6 +217,8 @@ def purge(api,pid,confirmation,delete_repo=False):
     import components
     private=components.directory(api,pid)
     if private.is_dir() and not components.busy(api,pid):shutil.rmtree(private,ignore_errors=True)
+    result_copies=api.DATA/"results"/str(pid)
+    if result_copies.is_dir() and not result_copies.is_symlink() and not result_copies.parent.is_symlink():shutil.rmtree(result_copies,ignore_errors=True)
     builds=api.DATA/"builds"/str(pid)
     preserved=""
     try:

@@ -46,6 +46,49 @@ class WorkflowTests(unittest.TestCase):
     def task(self,tid):return server.one("select * from tasks where id=?",(tid,))
     def state(self,tid):return workflow.get_run(server,tid)[0]
 
+    def test_file_contract_blocks_text_claim_and_recovers(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False})
+        tid=self.create()
+        plan=json.loads(self.plan());plan.update(title="Interval merge implementation",requires_files=True,outputs=["solution.md"])
+        with self.fake_model([json.dumps(plan),"I saved solution.md"]):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["title"],"Interval merge implementation")
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        self.assertEqual(self.state(tid)["attention"],"missing_outputs")
+        self.assertEqual(self.state(tid)["calls"],2)  # no wasted QA call
+        workflow.control(server,self.pid,tid,"resume")
+        def saved():
+            server.artifact(tid,"saved:test","solution.md","deliverable","actual output",self.ids["Developer"])
+            return "Saved the actual file"
+        with self.fake_model([saved,'{"verdict":"PASS","feedback":"verified"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertTrue(server.workspace.detail(server,self.pid,tid)["deliverables"][0]["verified"])
+
+    def test_follow_up_context_title_and_scope(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False})
+        tid=self.create()
+        with self.fake_model([self.plan(),"previous report secret",'{"verdict":"PASS","feedback":"ok"}']):
+            workflow.run(server,tid)
+        server.artifact(tid,"saved:1","brief.md","deliverable","Old brief",self.ids["Developer"])
+        with server.db() as c:
+            c.execute("insert into task_attachments(task_id,name,mime,width,height,data) values(?,?,?,?,?,?)",(tid,"ref.png","image/png",1,1,b"reference"))
+        # This fixture has non-image bytes; test inheritance without model vision.
+        new=workflow.create(server,self.pid,{"prompt":"Change the color","parent_task_id":tid})["id"]
+        self.assertEqual(self.task(new)["parent_task_id"],tid)
+        self.assertIn("previous report secret",self.task(new)["context_snapshot"])
+        self.assertIn("brief.md",self.task(new)["context_snapshot"])
+        self.assertEqual(server.one("select data from task_attachments where task_id=?",(new,))["data"],b"reference")
+        server.workspace.rename(server,self.pid,new,"Manual rename")
+        plan=json.loads(self.plan());plan["title"]="Color correction"
+        # Skip actual vision request in this test, while retaining the attachment.
+        with self.fake_model([json.dumps(plan),"changed",'{"verdict":"PASS","feedback":"ok"}']), patch.object(server.attachments,"model_messages",side_effect=lambda a,b,c,m:m):
+            workflow.run(server,new)
+        self.assertEqual(self.task(new)["title"],"Manual rename")
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertTrue(any("previous report secret" in json.dumps(r) for r in self.requests))
+        with self.assertRaises(ValueError):server.workspace.follow_context(server,self.other,tid)
+
     def test_required_tests_no_execution_cannot_pass(self):
         server.execute("update agents set tools=? where id=?",(json.dumps(["execute"]),self.ids["QA"]))
         workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1,"require_tests":True})

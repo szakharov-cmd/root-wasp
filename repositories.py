@@ -138,7 +138,9 @@ def archive(api,pid,target):
     return count
 
 def open_folder(api,pid):
-    root=api.project_repo(pid)
+    return open_path(api.project_repo(pid))
+
+def open_path(root):
     opener=shutil.which("xdg-open")
     if not opener:raise ValueError("xdg-open is not installed")
     proc=subprocess.Popen([opener,str(root)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)

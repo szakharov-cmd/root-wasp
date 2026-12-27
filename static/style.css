@@ -206,3 +206,29 @@ dialog::backdrop{background:#20261d40;backdrop-filter:blur(2px)}
 .flow-panel+.stacked{padding:12px 14px}
 .lane{margin-bottom:7px}.lane-track{height:19px}.timeline-segment{top:4px;height:11px}
 @media(max-width:680px){.task-focus .detail-heading h2{font-size:21px}.task-focus .detail-tabs{gap:15px}.attention-box{padding:10px;grid-template-columns:21px minmax(0,1fr)}.flow-chain .flow-avatar{display:none}}
+
+/* Task deliverables and safe Markdown typography */
+.task-outputs{margin:0 0 18px;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.task-outputs h3{margin:0;font-size:15px}.task-outputs>.hint{margin:8px 0}
+.output-list{margin-top:8px}.output-row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);min-width:0}
+.output-icon{height:39px;width:42px;flex:none;display:grid;place-items:center;background:#edf0ea;border-radius:6px;color:#516c55;font-size:10px;font-weight:650}
+.output-info{flex:1;min-width:0}.output-info strong,.output-info small{display:block;overflow-wrap:anywhere}.output-info strong{font-size:13px;font-weight:600}.output-info small{font-size:11px;color:var(--muted);margin-top:3px}
+.markdown{font-size:14px;line-height:1.75;color:var(--text);overflow-wrap:anywhere;white-space:normal;min-width:0}
+.markdown p{margin:9px 0 13px}.markdown h2,.markdown h3,.markdown h4,.markdown h5{font-weight:650;line-height:1.35;margin:21px 0 8px;letter-spacing:-.25px}
+.markdown h2{font-size:21px}.markdown h3{font-size:18px}.markdown h4{font-size:16px}.markdown h5{font-size:14px}
+.markdown h2:first-child,.markdown h3:first-child,.markdown h4:first-child,.markdown p:first-child{margin-top:0}
+.markdown ul,.markdown ol{margin:8px 0 15px;padding-left:23px}.markdown li{margin:3px 0}
+.markdown strong{font-weight:650}.markdown a{color:#42684c;text-underline-offset:3px}
+.markdown blockquote{margin:13px 0;padding:8px 14px;border-left:3px solid #9bae97;background:#f2f4ef;color:#525d51}
+.markdown hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+.markdown code{background:#eaece6;border-radius:4px;padding:2px 4px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+.md-code{margin:12px 0;background:#f4f5f1;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.md-code pre,.artifact-preview .md-code pre{margin:0;padding:12px 14px;overflow:auto;white-space:pre;max-height:420px;border:0;border-radius:0;background:transparent}
+.md-code pre code{background:transparent;padding:0;white-space:pre;font-size:12px}
+.md-language{border-bottom:1px solid var(--line);color:var(--muted);font:11px/1.6 ui-monospace,monospace;padding:4px 12px}
+.md-table{overflow-x:auto;margin:12px 0}.markdown table{width:100%;border-collapse:collapse;font-size:13px}
+.markdown th,.markdown td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}.markdown th{background:#eff1ec;font-weight:600}
+.markdown tbody tr:nth-child(even){background:#fafbf8}
+.preview-content{max-height:65vh;overflow:auto;padding:14px 0}
+.work-result{padding:12px}.qa-result .markdown{font-size:13px;margin-top:8px}
+@media(max-width:680px){.output-row{gap:7px}.output-icon{width:33px;height:34px}.task-outputs{padding:10px}.output-row .download{font-size:11px;padding:6px 8px}}

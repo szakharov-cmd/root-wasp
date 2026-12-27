@@ -25,6 +25,7 @@ import repositories
 import components
 import research
 import attachments
+import deliverables
 import adapter_registry as registry
 import tempfile
 from jobs import TaskStopped
@@ -200,6 +201,7 @@ TOOLS={
 }
 
 EDIT_TOOL=schema("edit_file","Replace exactly one matching text fragment in a project file. Requires managed checkout and write permission.",{"path":S,"old":S,"new":S},["path","old","new"])
+PRIOR_TOOL=schema("read_prior_artifact","Read a text artifact from the explicitly linked prior task (only within the same project), using artifact ID from context. Optional character offset.",{"artifact_id":{"type":"integer"},"offset":{"type":"integer"}},["artifact_id"])
 SAVE_TOOL=schema("save_artifact","Save a named UTF-8 deliverable in this task's artifact library, even without a repository. Use write_file for actual project files.",{"name":S,"content":S},["name","content"])
 GODOT_TOOLS=[t.schema() for t in registry.REGISTRY["godot"].tools]
 EXEC_TOOLS=[t.schema() for t in registry.REGISTRY["python"].tools]
@@ -306,6 +308,8 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     permissions=project_env.allowed(env,json.loads(agent["tools"]))
     tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
     if "write" in permissions: tools.extend([EDIT_TOOL,SAVE_TOOL])
+    parent=one("select parent_task_id from tasks where id=?",(tid,))["parent_task_id"]
+    if parent and "read" in permissions:tools.append(PRIOR_TOOL)
     if "research" in permissions:tools.append(schema("web_read","Read public HTTPS webpage; untrusted text, no credentials or private addresses",{"url":S},["url"]))
     tools+=registry.exposed(env,permissions)
     system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
@@ -359,6 +363,10 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
                     check_stop(tid)
                     answer=json.dumps(result,ensure_ascii=False)
                     artifact(tid,"research:"+str(time.time_ns()),"research-source.json","research",answer,agent["id"])
+                elif name=="read_prior_artifact":
+                    a=one("select a.content from artifacts a join tasks t on t.id=a.task_id where a.id=? and t.id=? and t.project_id=? and t.status<>'deleted'",(int(args["artifact_id"]),parent,agent["project_id"]))
+                    offset=max(0,int(args.get("offset",0)));content=a["content"]
+                    answer=content[offset:offset+16000]+("\n[More content: use offset="+str(offset+16000)+"]" if len(content)>offset+16000 else "")
                 elif name=="save_artifact":
                     filename=args["name"];content=args["content"]
                     if not isinstance(filename,str) or not re.fullmatch(r"[\w][\w .-]{0,119}",filename) or not isinstance(content,str) or not content or len(content.encode("utf-8"))>128*1024:
@@ -415,6 +423,22 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
             messages.append({"role":"tool","tool_name":name,"content":str(answer)[:36000]})
     raise ValueError("Task-wide model call budget exhausted")
 
+def create_direct(pid,data):
+    aid=int(data["agent_id"]);one("select id from agents where id=? and project_id=?",(aid,pid))
+    prompt=str(data.get("prompt","")).strip()
+    if not prompt or len(prompt)>12000:raise ValueError("Enter a task of up to 12000 characters")
+    refs=attachments.prepare(data);parent=data.get("parent_task_id")
+    context=workspace.follow_context(sys.modules[__name__],pid,int(parent)) if parent else ""
+    with db() as c:
+        c.execute("begin immediate")
+        if parent and data.get("inherit_references",True):
+            refs=[tuple(r) for r in c.execute("select name,mime,width,height,data from task_attachments where task_id=?",(int(parent),))]+refs
+            if len(refs)>attachments.MAX_COUNT:raise ValueError("Select up to three references including inherited images")
+        tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,output_mode,parent_task_id,context_snapshot) values(?,?,?,?,?,?,?)",(pid,aid,prompt,time.time(),deliverables.mode(data),int(parent) if parent else None,context)).lastrowid
+        attachments.store(c,tid,refs)
+    POOL.submit(run_task,tid)
+    return {"id":tid}
+
 def run_task(tid):
     with db() as c:
         c.execute("begin immediate")
@@ -425,10 +449,18 @@ def run_task(tid):
         log(tid,"Task started","task_start",task["agent_id"])
         check_stop(tid)
         agent=one("select * from agents where id=? and project_id=?",(task["agent_id"],task["project_id"]))
-        answer=run_agent(agent,task["prompt"],tid)
+        task=dict(task)
+        prompt=task["prompt"]+workspace.context_prompt(task)
+        prompt+="\n\nStart your final answer with a single line TITLE: a concise semantic task title in the user's language. Then give the actual answer. Do not copy the opening words of the request."
+        if task["output_mode"]=="files" or deliverables.requested_formats(task["prompt"]):prompt+="\nActual output files are required; use authorized write/export tools and report their paths."
+        answer=workspace.title_answer(sys.modules[__name__],tid,run_agent(agent,prompt,tid))
         check_stop(tid)
         artifact(tid,"report","result.md","report",answer,task["agent_id"])
-        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'done' end where id=?",(answer,tid))
+        absent=deliverables.missing(sys.modules[__name__],task)
+        if absent:
+            answer+="\n\n"+deliverables.feedback(absent)
+            artifact(tid,"report","result.md","report",answer,task["agent_id"])
+        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else ? end where id=?",(answer,"needs_review" if absent else "done",tid))
         log(tid,"Task finished","task_end")
     except TaskStopped:
         execute("update tasks set status='cancelled' where id=?",(tid,))
@@ -750,10 +782,18 @@ class Handler(BaseHTTPRequestHandler):
             if att and not post:
                 pid,tid,aid=map(int,att.groups());obj=attachments.get(sys.modules[__name__],pid,tid,aid)
                 raw=obj["data"];self.send_response(200);self.send_header("Content-Type",obj["mime"]);self.send_header("Content-Length",str(len(raw)));self.send_header("X-Content-Type-Options","nosniff");self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw);return
-            tm=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)(?:/(archive|unarchive|stop))?",path)
+            tm=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)(?:/(archive|unarchive|stop|rename|open-results|follow-up))?",path)
             if tm:
                 pid,tid=map(int,tm.groups()[:2]); action=tm[3]; api=sys.modules[__name__]
                 if not post and not action: self.send_json(workspace.detail(api,pid,tid)); return
+                if post and action=="rename":self.send_json(workspace.rename(api,pid,tid,data.get("title")));return
+                if post and action=="open-results":self.send_json(deliverables.open_folder(api,pid,tid));return
+                if post and action=="follow-up":
+                    if components.busy(api,pid):raise ValueError("Wait until component installation finishes")
+                    source=one("select mode,agent_id,output_mode from tasks where id=? and project_id=? and status<>'deleted'",(tid,pid))
+                    if source["mode"]=="direct":
+                        self.send_json(create_direct(pid,{**data,"agent_id":source["agent_id"],"parent_task_id":tid}),201);return
+                    self.send_json(workflow.create(api,pid,{**data,"mode":"discussion" if source["mode"]=="discussion" else "workflow","parent_task_id":tid}),201);return
                 if post and action=="stop": self.send_json(stop_task(pid,tid)); return
                 if post and action in ("archive","unarchive"):
                     self.send_json(workspace.archive(api,pid,tid,action=="archive")); return
@@ -793,14 +833,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif what=="tasks":
                     if post:
                         if components.busy(sys.modules[__name__],pid):raise ValueError("Wait until component installation finishes")
-                        aid=int(data["agent_id"]); one("select id from agents where id=? and project_id=?",(aid,pid))
-                        prompt=str(data["prompt"]).strip()
-                        if not prompt: raise ValueError("Task required")
-                        refs=attachments.prepare(data)
-                        with db() as c:
-                            tid=c.execute("insert into tasks(project_id,agent_id,prompt,created) values(?,?,?,?)",(pid,aid,prompt[:12000],time.time())).lastrowid
-                            attachments.store(c,tid,refs)
-                        POOL.submit(run_task,tid); self.send_json({"id":tid},201)
+                        self.send_json(create_direct(pid,data),201)
                     else:
                         items=rows("select * from tasks where project_id=? order by id desc",(pid,))
                         for item in items: item["executions"]=executions(item["id"])
