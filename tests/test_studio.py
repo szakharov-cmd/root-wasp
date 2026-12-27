@@ -56,6 +56,76 @@ class StudioTests(unittest.TestCase):
         self.assertEqual((self.root/"hello.txt").read_text(),"new content")
         self.assertIn("Developer: write_file",task["logs"])
         self.assertNotIn("Private:",task["logs"])
+    def test_final_token_limit_retries_without_repeating_delegation(self):
+        producer=self.agent("Producer",tools=["delegate"])
+        dev=self.agent("Developer")
+        qa=self.agent("QA")
+        model="qwen3.5:9b-q4_K_M"
+        for aid in (producer,dev,qa):
+            server.execute("update agents set model=? where id=?",(model,aid))
+        def delegate(name):
+            return {"message":{"thinking":"internal trace", "tool_calls":[
+                {"function":{"name":"delegate","arguments":{"agent":name,"task":"help"}}}]},
+                "done_reason":"stop"}
+        responses=[delegate("Developer"),
+            {"message":{"content":"Implementation"}, "done_reason":"stop"},
+            delegate("QA"),
+            {"message":{"content":"PASS"}, "done_reason":"stop"},
+            {"message":{"thinking":"long internal trace","content":""},
+                "done_reason":"length","eval_count":4096,"eval_duration":60_000_000_000},
+            {"message":{"content":"Implementation reviewed: PASS"}, "done_reason":"stop"}]
+        requests=[]
+        def fake(path,data=None,timeout=0):
+            if path=="/api/tags": return {"models":[{"name":model,"size":1000}]}
+            if path=="/api/ps": return {"models":[]}
+            requests.append(json.loads(json.dumps(data)))
+            return responses.pop(0)
+        tid=self.task(producer)
+        with patch.object(server,"ollama",side_effect=fake), patch.dict(server.os.environ,{"STUDIO_QWEN_THINK":"0"}):
+            server.run_task(tid)
+        task=server.one("select * from tasks where id=?",(tid,))
+        self.assertEqual(task["status"],"done",task["result"])
+        self.assertEqual(len(requests),6)
+        self.assertEqual(requests[-2]["options"]["num_predict"],4096)
+        self.assertEqual(requests[-1]["options"]["num_predict"],8192)
+        self.assertIs(requests[-1]["think"],False)
+        self.assertEqual(requests[-1]["messages"],requests[-2]["messages"])
+        self.assertIn("Implementation",json.dumps(requests[-1]["messages"]))
+        self.assertIn("PASS",json.dumps(requests[-1]["messages"]))
+        self.assertIn("internal trace",json.dumps(requests[-1]["messages"]))
+        self.assertNotIn("internal trace",task["logs"])
+        self.assertIn("retrying same step",task["logs"])
+        self.assertIn("68.3 tok/s",task["logs"])
+
+    def test_truncated_partial_answer_not_marked_done(self):
+        tid=self.task(self.agent("Tester"))
+        def fake(path,data=None,timeout=0):
+            if path=="/api/tags": return {"models":[{"name":"local:latest","size":1000}]}
+            if path=="/api/ps": return {"models":[]}
+            return {"message":{"content":"Partial code"}, "done_reason":"length",
+                    "eval_count":data["options"]["num_predict"]}
+        with patch.object(server,"ollama",side_effect=fake): server.run_task(tid)
+        task=server.one("select * from tasks where id=?",(tid,))
+        self.assertEqual(task["status"],"failed")
+        self.assertIn("reason=length",task["result"])
+        self.assertIn("answer=partial",task["result"])
+        self.assertIn("Task failed",task["logs"])
+
+    def test_truncated_tool_call_not_executed_before_retry(self):
+        aid=self.agent("Developer",tools=["write"])
+        tid=self.task(aid)
+        responses=[
+            {"done_reason":"length","message":{"tool_calls":[
+                {"function":{"name":"write_file","arguments":{"path":"hello.txt","content":"partial"}}}]}},
+            {"done_reason":"stop","message":{"content":"No write needed"}}]
+        def fake(path,data=None,timeout=0):
+            if path=="/api/tags": return {"models":[{"name":"local:latest","size":1000}]}
+            if path=="/api/ps": return {"models":[]}
+            return responses.pop(0)
+        with patch.object(server,"ollama",side_effect=fake): server.run_task(tid)
+        self.assertEqual((self.root/"hello.txt").read_text(),"original")
+        self.assertEqual(server.one("select status from tasks where id=?",(tid,))["status"],"done")
+
     def test_remote_models_blocked(self):
         for model in ["test:cloud","test-cloud","cloud"]:
             with self.assertRaises(ValueError): server.agent_data({"name":"Test","model":model})

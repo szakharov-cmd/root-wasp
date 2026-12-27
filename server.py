@@ -59,8 +59,15 @@ def execute(sql,args=()):
 
 def ollama(path, data=None, timeout=10):
     req=urllib.request.Request(OLLAMA+path, data=None if data is None else json.dumps(data).encode(), headers={"Content-Type":"application/json"})
-    with LOCAL_HTTP.open(req,timeout=timeout) as r:
-        return json.load(r)
+    try:
+        with LOCAL_HTTP.open(req,timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            detail=json.loads(e.read(8192)).get("error","")
+        except (ValueError,TypeError,AttributeError):
+            detail=""
+        raise ValueError(f"Ollama HTTP {e.code}: {str(detail or e.reason)[:1000]}") from e
 
 def hardware():
     gpus=[]
@@ -144,6 +151,47 @@ TOOLS={
     "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
 }
 
+def chat_step(agent, messages, tools, tid, budget):
+    """Retry incomplete model turns without redoing completed tool calls."""
+    context=agent["context"]
+    initial=min(4096,max(1024,context//4))
+    maximum=min(8192,max(initial,context//2))
+    limits=[initial,maximum] if initial<maximum else [initial,initial]
+    # Qwen3/3.5 can spend the entire output allowance on thinking. In the
+    # multi-agent workflow use their fast mode by default; an administrator
+    # may opt into reasoning via STUDIO_QWEN_THINK=1.
+    qwen=bool(re.search(r"(?:^|/)qwen3(?:\.5)?(?::|$)",agent["model"],re.I))
+    for attempt,limit in enumerate(limits):
+        budget[0]-=1
+        if budget[0]<0: raise ValueError("Task-wide model call budget exhausted")
+        req={"model":agent["model"],"messages":messages,"stream":False,
+             "options":{"num_ctx":context,"num_predict":limit}}
+        if tools: req["tools"]=tools
+        if qwen:
+            req["think"]=os.environ.get("STUDIO_QWEN_THINK","0")=="1" and attempt==0
+        response=ollama("/api/chat",req,timeout=600)
+        msg=response.get("message") or {}
+        calls=msg.get("tool_calls") or []
+        answer=(msg.get("content") or "").strip()
+        reason=response.get("done_reason") or "unknown"
+        count=response.get("eval_count") or 0
+        duration=response.get("eval_duration") or 0
+        speed=f", {count/(duration/1e9):.1f} tok/s" if duration and count else ""
+        log(tid,f"{agent['name']}: response {reason}, {count}/{limit} tokens{speed}")
+        incomplete=(reason=="length" or response.get("done") is False
+                    or (not calls and not answer))
+        if not incomplete:
+            return msg
+        if attempt+1<len(limits):
+            log(tid,f"{agent['name']}: incomplete response; retrying same step with {maximum} tokens (completed tool results retained)")
+            continue
+        raise ValueError(
+            f"{agent['name']}: incomplete model response after retry "
+            f"(reason={reason}, tokens={count}/{limit}, "
+            f"answer={'partial' if answer else 'empty'}). "
+            "Try a more focused task or a larger context.")
+    raise ValueError("Unreachable model response state")
+
 def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
     if budget is None: budget=[36]
     if depth>2 or agent["id"] in chain: raise ValueError("Delegation depth or cycle limit")
@@ -161,20 +209,19 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
         messages.extend([{"role":"user","content":item["prompt"][:3500]},{"role":"assistant","content":item["result"][:3500]}])
     messages.append({"role":"user","content":prompt})
     for step in range(MAX_STEPS):
-        budget[0]-=1
-        if budget[0]<0: raise ValueError("Task-wide model call budget exhausted")
         log(tid,f"{agent['name']}: model step {step+1} ({agent['model']})")
-        req={"model":agent["model"],"messages":messages,"stream":False,"options":{"num_ctx":agent["context"],"num_predict":2048}}
-        if tools: req["tools"]=tools
-        response=ollama("/api/chat",req,timeout=600)
-        msg=response.get("message",{})
-        calls=msg.get("tool_calls",[])
+        msg=chat_step(agent,messages,tools,tid,budget)
+        calls=msg.get("tool_calls") or []
         if not calls:
             answer=msg.get("content","").strip()
             if not answer: raise ValueError("Model returned no answer")
             log(tid,f"{agent['name']}: finished")
             return answer
-        messages.append({"role":"assistant","content":msg.get("content",""),"tool_calls":calls})
+        assistant={"role":"assistant","content":msg.get("content") or "","tool_calls":calls}
+        # Preserve provider-supplied thinking only within the model conversation.
+        # Do not log or return the raw thinking trace.
+        if msg.get("thinking"): assistant["thinking"]=msg["thinking"]
+        messages.append(assistant)
         for call in calls[:4]:
             fn=call.get("function",{}); name=fn.get("name")
             args=fn.get("arguments",{})
@@ -213,7 +260,9 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
                         p.write_text(content,encoding="utf-8")
                         answer=f"Wrote {args['path']} ({len(content)} characters)"
                     else: raise ValueError("Unknown tool")
-            except Exception as e: answer="Tool error: "+str(e)
+            except Exception as e:
+                answer="Tool error: "+str(e)
+                log(tid,f"{agent['name']}: {name} failed: {e}")
             messages.append({"role":"tool","tool_name":name,"content":str(answer)[:36000]})
     raise ValueError("Maximum agent steps reached")
 
@@ -225,6 +274,7 @@ def run_task(tid):
         answer=run_agent(agent,task["prompt"],tid)
         execute("update tasks set result=?,status='done' where id=?",(answer,tid))
     except Exception as e:
+        log(tid,f"Task failed: {e}")
         execute("update tasks set result=?,status='failed' where id=?",(str(e),tid))
 
 def clone_repo(pid,url):
