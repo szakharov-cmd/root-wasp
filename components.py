@@ -150,4 +150,6 @@ def select(api,pid,data):
     return {"status":"running"}
 
 def busy(api,pid):
-    with LOCK:return JOBS.get((str(api.DATA),pid),{}).get("status")=="running"
+    import comfy_runtime
+    with LOCK:godot_busy=JOBS.get((str(api.DATA),pid),{}).get("status")=="running"
+    return godot_busy or (comfy_runtime.busy(api) and comfy_runtime.owner(api)==pid)

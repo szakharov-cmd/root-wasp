@@ -27,6 +27,8 @@ import research
 import attachments
 import deliverables
 import comfy_adapter
+import comfy_runtime
+import team_presets
 import adapter_registry as registry
 import tempfile
 from jobs import TaskStopped
@@ -503,7 +505,7 @@ def run_adapter_job(tid,name,args):
 
 def create_design_team(pid,model,qa_model=None,upgrade=False):
     api=sys.modules[__name__]
-    game.require_idle(api,pid);game.managed(api,pid)
+    game.require_idle(api,pid)
     env=project_env.get(api,pid)
     if "design" not in env["capabilities"] or "comfyui" not in env["capabilities"]:raise ValueError("Select the Design / visual assets template first")
     installed={m["name"] for m in models()["models"]}
@@ -531,8 +533,10 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
             c.execute("update agents set model=? where project_id=? and id=?",(qa_model,pid,cfg["reviewer_id"]))
         return {"agents":[aid],"vision_qa":visual,"upgraded":True}
     with db() as c:
+        c.execute("begin immediate")
+        if c.execute("select 1 from agents where project_id=?",(pid,)).fetchone():raise ValueError("Project already has agents")
         ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],qa_model if i==3 else model,r[2],json.dumps(r[3]))).lastrowid for i,r in enumerate(roles)]
-        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?)",(pid,ids[0],ids[3],3,48,60,1))
+        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=0,require_godot=0",(pid,ids[0],ids[3],3,48,60,1))
     return {"agents":ids,"vision_qa":visual}
 
 def start_game_job(pid,kind):
@@ -648,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
             if post and path=="/api/update/check":
                 self.send_json(updater.check()); return
             if post and path=="/api/update/apply":
-                if rows("select id from tasks where status in ('queued','running')") or any(components.busy(sys.modules[__name__],p["id"]) for p in rows("select id from projects where deleted=0")):
+                if rows("select id from tasks where status in ('queued','running')") or comfy_runtime.busy(sys.modules[__name__]) or any(components.busy(sys.modules[__name__],p["id"]) for p in rows("select id from projects where deleted=0")):
                     raise ValueError("Wait for queued and running tasks or component downloads before updating")
                 self.send_json(updater.schedule(str(data.get("target",""))),202); return
             if post and path=="/api/runner/check":
@@ -681,7 +685,11 @@ class Handler(BaseHTTPRequestHandler):
                             else:project_env.init_workspace(sys.modules[__name__],pid)
                         except Exception:
                             execute("delete from projects where id=?",(pid,));raise
-                    self.send_json({"id":pid},201)
+                    result={"id":pid}
+                    if data.get("team_template") is True:
+                        try:result["team"]=team_presets.create(sys.modules[__name__],pid,data.get("model"),data.get("qa_model"))
+                        except (ValueError,OSError) as e:result["team_error"]=str(e)
+                    self.send_json(result,201)
                 else:
                     items=rows("select * from projects where deleted=0 order by id")
                     for item in items:
@@ -720,6 +728,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not post and action=="scan":self.send_json(repositories.scan(project_repo(pid)));return
                 if post and action=="repository/rename":self.send_json(repositories.rename(api,pid,data.get("name","")));return
                 if post and action=="repository/open":self.send_json(repositories.open_folder(api,pid));return
+            preset=re.fullmatch(r"/api/projects/(\d+)/team/preset",path)
+            if preset and post:
+                self.send_json(team_presets.create(sys.modules[__name__],int(preset[1]),data.get("model"),data.get("qa_model")));return
+            managed_comfy=re.fullmatch(r"/api/projects/(\d+)/comfyui/runtime",path)
+            if managed_comfy:
+                pid=int(managed_comfy[1]);api=sys.modules[__name__]
+                project_env.require(api,pid,"comfyui")
+                self.send_json(comfy_runtime.action(api,pid,data) if post else comfy_runtime.status(api));return
             adapter_match=re.fullmatch(r"/api/projects/(\d+)/adapters/([a-z0-9_-]+)(?:/(run|team))?",path)
             if adapter_match:
                 pid=int(adapter_match[1]);aid=adapter_match[2];action=adapter_match[3];api=sys.modules[__name__]

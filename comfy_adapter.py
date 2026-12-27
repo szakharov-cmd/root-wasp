@@ -15,6 +15,7 @@ import base64
 import attachments
 import components
 import game
+import comfy_runtime
 
 MAX_IMAGE=12*1024**2
 MAX_JSON=4*1024**2
@@ -44,11 +45,14 @@ def choices(port):
 
 def status(api,pid):
     cfg=settings(api,pid);port=cfg.get("port",8188);available=[];error=""
-    try:available=choices(port);online=True
+    managed=cfg.get("mode")=="managed";runtime=comfy_runtime.status(api)
+    try:
+        if managed and not runtime["running"]:raise ValueError("Managed ComfyUI is stopped")
+        available=choices(port);online=True
     except (OSError,ValueError,TypeError,KeyError,IndexError) as e:online=False;error=str(e)[:250]
     checkpoint=cfg.get("checkpoint","")
     return {"installed":online,"ready":online and checkpoint in available and bool(cfg.get("exclusive")),"sandbox":False,
-            "path":f"http://127.0.0.1:{port}","port":port,"checkpoints":available,"selection":cfg,"error":error,
+            "path":f"http://127.0.0.1:{port}","port":port,"checkpoints":available,"selection":cfg,"error":error,"runtime":runtime,
             "setup_hint":"Start a trusted local ComfyUI instance on 127.0.0.1:8188, install an SDXL/SD 1.5 safetensors checkpoint, then select it here. No cloud API or custom nodes. Use a dedicated idle instance."}
 
 def configure(api,pid,data):
@@ -60,7 +64,7 @@ def configure(api,pid,data):
     if not isinstance(checkpoint,str) or len(checkpoint)>300:raise ValueError("Invalid checkpoint")
     if checkpoint and checkpoint not in choices(port):raise ValueError("Select an installed safetensors checkpoint")
     if checkpoint and data.get("exclusive") is not True:raise ValueError("Confirm that this instance is dedicated to RootWasp jobs")
-    cfg=components.config(api,pid);cfg["comfyui"]={"port":port,"checkpoint":checkpoint,"exclusive":data.get("exclusive") is True}
+    cfg=components.config(api,pid);cfg["comfyui"]={"mode":"local","port":port,"checkpoint":checkpoint,"exclusive":data.get("exclusive") is True}
     api.execute("update projects set components=? where id=?",(json.dumps(cfg),pid))
     return status(api,pid)
 
@@ -146,6 +150,11 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid):
     try:
         root=game.managed(api,pid)
         cfg=settings(api,pid);port=cfg.get("port",8188);checkpoint=cfg.get("checkpoint","")
+        if cfg.get("mode")=="managed":
+            port=comfy_runtime.PORT
+            if comfy_runtime.busy(api):raise ValueError("Managed ComfyUI is installing; wait for completion")
+            if not comfy_runtime.process(api):
+                check();release_ollama(api);comfy_runtime.start(api,lambda:cancel() or time.monotonic()>=limit);check()
         if not cfg.get("exclusive") or not checkpoint or checkpoint not in choices(port):raise ValueError("Configure a dedicated local ComfyUI instance and select an installed SD/SDXL checkpoint")
         target=game.path(api,root,args["output"])
         if target.suffix.lower()!=".png":raise ValueError("Choose a relative PNG output path")

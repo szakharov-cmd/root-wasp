@@ -27,7 +27,7 @@ if ((purge || purge_models)); then
     if ((purge)); then
         echo "This will permanently delete ALL data in $APP/data (even uncommitted changes to managed repositories)."
     else
-        echo "This will permanently delete RootWasp's private models and Ollama home."
+        echo "This will permanently delete RootWasp's private Ollama and ComfyUI models and Ollama home."
     fi
     if ((!yes)); then
         read -r -p "Type DELETE to confirm: " answer || die 'Cancelled.'
@@ -45,7 +45,7 @@ rm -rf -- "$STATE"
 if ((purge)); then
     rm -rf -- "$APP/data"
 elif ((purge_models)); then
-    rm -rf -- "$OLLAMA_MODELS_DIR" "$OLLAMA_HOME"
+    rm -rf -- "$OLLAMA_MODELS_DIR" "$OLLAMA_HOME" "$APP/data/comfyui-models"
 fi
 echo 'RootWasp services and private runtime removed.'
 if ((!purge)); then echo "Project data retained: $APP/data"; fi
