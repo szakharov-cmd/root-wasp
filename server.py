@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 import updater
 import workflow
+import runner
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -45,6 +46,10 @@ def init():
         create table if not exists agents(id integer primary key, project_id integer not null, name text not null, role text not null, model text not null, prompt text not null, tools text not null default '[]', context integer not null default 16384);
         create table if not exists tasks(id integer primary key, project_id integer not null, agent_id integer not null, prompt text not null, status text not null default 'queued', result text not null default '', logs text not null default '[]', created real not null);
         """)
+        c.execute("""create table if not exists execution_runs(
+          id integer primary key, task_id integer not null, agent_id integer not null,
+          tool text not null, status text not null, exit_code integer, test_count integer not null,
+          output text not null, duration real not null, created real not null)""")
         workflow.init(c)
         c.execute("update tasks set status='interrupted' where status in ('running','queued')")
 
@@ -154,6 +159,29 @@ TOOLS={
     "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
 }
 
+EXEC_TOOLS=[
+    schema("run_python","Execute inline Python in an isolated sandbox. Not a test verdict.",{"code":S},["code"]),
+    schema("run_python_tests","Execute inline Python implementation as solution.py and independent unittest code importing solution. No repository needed.",{"code":S,"tests":S},["code","tests"]),
+    schema("run_tests","Run existing Python unittest discovery in the read-only project snapshot; needs read permission.",{"directory":S},[]),
+]
+
+def executions(tid, agent_id=None, after=0):
+    sql="select * from execution_runs where task_id=? and id>?"
+    args=(tid,after)
+    if agent_id is not None: sql+=" and agent_id=?"; args+=(agent_id,)
+    return rows(sql+" order by id",args)
+
+def execute_code(agent, tid, name, args, permissions, deadline):
+    root=None
+    if name=="run_tests" and "read" in permissions:
+        root=project_repo(agent["project_id"])
+    timeout=30 if deadline is None else min(30,deadline-time.monotonic())
+    result=runner.execute(name,args,root,timeout)
+    rid=execute("insert into execution_runs(task_id,agent_id,tool,status,exit_code,test_count,output,duration,created) values(?,?,?,?,?,?,?,?,?)",
+                (tid,agent["id"],name,result["status"],result["exit_code"],result["test_count"],result["output"],result["duration"],time.time()))
+    log(tid,f"{agent['name']}: execution #{rid} {result['status']} ({result['duration']} sec)")
+    return json.dumps({"id":rid,**result},ensure_ascii=False)
+
 def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None):
     """Retry incomplete model turns without redoing completed tool calls."""
     context=agent["context"]
@@ -220,7 +248,9 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     project=one("select * from projects where id=?",(agent["project_id"],))
     permissions=json.loads(agent["tools"])
     tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
+    if "execute" in permissions: tools+=EXEC_TOOLS
     system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
+    if "execute" in permissions: system+="\nUse execution tools for real Python validation. Sandbox has no network; repository tests are read-only. Report actual test count and output, never invent a pass."
     history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid)) if history_enabled else []
     messages=[{"role":"system","content":system}]
     for item in reversed(history):
@@ -245,7 +275,7 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
             args=fn.get("arguments",{})
             try:
                 if isinstance(args,str): args=json.loads(args)
-                allowed={TOOLS[x]["function"]["name"] for x in permissions if x in TOOLS}
+                allowed={x["function"]["name"] for x in tools}
                 if name not in allowed: raise ValueError("Tool not permitted")
                 log(tid,f"{agent['name']}: {name} {args.get('path',args.get('agent',''))}")
                 if name=="delegate":
@@ -253,6 +283,8 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
                     if not other: raise ValueError("Agent does not exist in this project")
                     child=one("select * from agents where id=?",(other["id"],))
                     answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget,meter=meter,deadline=deadline,history_enabled=history_enabled)
+                elif name in runner.TOOLS:
+                    answer=execute_code(agent,tid,name,args,permissions,deadline)
                 else:
                     root=project_repo(agent["project_id"])
                     if name=="list_files":
@@ -318,7 +350,7 @@ def agent_data(data):
     if context not in (4096,8192,16384,32768,65536): raise ValueError("Invalid context length")
     name=str(data.get("name","")).strip()
     if not name: raise ValueError("Agent name required")
-    tools=[x for x in data.get("tools",[]) if x in TOOLS]
+    tools=[x for x in data.get("tools",[]) if x in TOOLS or x=="execute"]
     return (name[:100],str(data.get("role",""))[:300],model[:160],str(data.get("prompt",""))[:12000],json.dumps(tools),context)
 
 class Handler(BaseHTTPRequestHandler):
@@ -360,9 +392,16 @@ class Handler(BaseHTTPRequestHandler):
                 if rows("select id from tasks where status in ('queued','running')"):
                     raise ValueError("Wait for queued and running tasks before updating")
                 self.send_json(updater.schedule(str(data.get("target",""))),202); return
+            if post and path=="/api/runner/check":
+                if rows("select id from tasks where status in ('queued','running')"):
+                    raise ValueError("Wait until active tasks finish before checking the sandbox")
+                self.send_json(runner.execute("run_python_tests",{
+                    "code":"def add(a,b): return a+b",
+                    "tests":"import unittest, solution\nclass TestSandbox(unittest.TestCase):\n def test_add(self): self.assertEqual(solution.add(2,3),5)\n"
+                },timeout=10)); return
             if path=="/api/status" and not post:
                 hw=hardware(); m=models()
-                self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1}); return
+                self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1,"runner":runner.status()}); return
             if path=="/api/projects":
                 if post:
                     name=str(data.get("name","")).strip()
@@ -398,7 +437,10 @@ class Handler(BaseHTTPRequestHandler):
                         if not prompt: raise ValueError("Task required")
                         tid=execute("insert into tasks(project_id,agent_id,prompt,created) values(?,?,?,?)",(pid,aid,prompt[:12000],time.time()))
                         POOL.submit(run_task,tid); self.send_json({"id":tid},201)
-                    else:self.send_json(rows("select * from tasks where project_id=? order by id desc",(pid,)))
+                    else:
+                        items=rows("select * from tasks where project_id=? order by id desc",(pid,))
+                        for item in items: item["executions"]=executions(item["id"])
+                        self.send_json(items)
                 elif what=="repo" and post:
                     if rows("select id from tasks where project_id=? and (status in ('queued','running') or (mode='workflow' and status in ('waiting_approval','paused','interrupted')))",(pid,)):
                         raise ValueError("Finish or cancel active workflows before changing the project repository")

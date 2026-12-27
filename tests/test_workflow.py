@@ -46,6 +46,32 @@ class WorkflowTests(unittest.TestCase):
     def task(self,tid):return server.one("select * from tasks where id=?",(tid,))
     def state(self,tid):return workflow.get_run(server,tid)[0]
 
+    def test_required_tests_no_execution_cannot_pass(self):
+        server.execute("update agents set tools=? where id=?",(json.dumps(["execute"]),self.ids["QA"]))
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1,"require_tests":True})
+        tid=self.create()
+        with self.fake_model([self.plan(),"implementation","I claim tests passed"]):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        self.assertIn("did not execute any tests",self.task(tid)["result"])
+
+    def test_required_tests_execution_record_allows_semantic_review(self):
+        server.execute("update agents set tools=? where id=?",(json.dumps(["execute"]),self.ids["QA"]))
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1,"require_tests":True})
+        tid=self.create()
+        real=server.run_agent
+        def fake_agent(agent,prompt,task_id,**kwargs):
+            if agent["id"]==self.ids["QA"]:
+                self.assertEqual(json.loads(agent["tools"]),["execute"])
+                server.execute_code(agent,task_id,"run_python_tests",{"code":"x=1","tests":"# mock"},["execute"],None)
+                return "Tests completed"
+            return real(agent,prompt,task_id,**kwargs)
+        result={"status":"passed","test_count":2,"exit_code":0,"output":"Ran 2 tests","duration":0.1}
+        with self.fake_model([self.plan(),"implementation",'{"verdict":"PASS","feedback":"criteria reviewed"}']), patch.object(server,"run_agent",side_effect=fake_agent), patch.object(server.runner,"execute",return_value=result):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertEqual(server.executions(tid)[0]["test_count"],2)
+
     def test_approval_and_revision_then_qa_pass(self):
         tid=self.create()
         responses=[self.plan(),"draft implementation",'{"verdict":"FAIL","feedback":"handle empty input"}',"fixed implementation",'{"verdict":"PASS","feedback":"reviewed"}']

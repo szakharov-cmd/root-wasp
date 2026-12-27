@@ -29,6 +29,13 @@ missing=()
 for cmd in python3 git curl tar zstd; do
     command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
+if ! command -v bwrap >/dev/null; then
+    if ((noninteractive)); then
+        echo "Code sandbox unavailable: run ./install.sh --no-model to install bubblewrap."
+    else
+        missing+=(bubblewrap)
+    fi
+fi
 ensure_prerequisites() {
     (("${#missing[@]}")) || return 0
     ((noninteractive == 0)) || die "Missing packages: ${missing[*]}. Run ./install.sh in a terminal to install them."

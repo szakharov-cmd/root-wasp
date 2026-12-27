@@ -64,7 +64,7 @@ class LifecycleTests(unittest.TestCase):
         self.units = self.config / "systemd/user"
         self.commands = base / "bin"
         self.commands.mkdir()
-        for name, content in (("systemctl", MOCK_SYSTEMCTL), ("curl", MOCK_CURL)):
+        for name, content in (("systemctl", MOCK_SYSTEMCTL), ("curl", MOCK_CURL), ("bwrap", "#!/bin/sh\nexit 0\n")):
             p = self.commands / name
             p.write_text(content)
             p.chmod(0o755)

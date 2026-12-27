@@ -22,6 +22,10 @@ def init(c):
       task_id integer primary key, state text not null, control text not null default '');
     """)
 
+    columns={r[1] for r in c.execute("pragma table_info(project_team)")}
+    if "require_tests" not in columns:
+        c.execute("alter table project_team add column require_tests integer not null default 0")
+
 def team(api,pid):
     r=api.rows("select * from project_team where project_id=?",(pid,))
     return r[0] if r else None
@@ -36,11 +40,15 @@ def save_team(api,pid,data):
         raise ValueError("Invalid execution limits")
     approval=int(data.get("approval",True))
     if approval not in (0,1): raise ValueError("Invalid approval option")
-    api.execute("""insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval)
-      values(?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,
+    require_tests=int(data.get("require_tests",False))
+    if require_tests not in (0,1): raise ValueError("Invalid testing option")
+    if require_tests and (not reviewer or "execute" not in json.loads(api.one("select tools from agents where id=?",(reviewer,))["tools"])):
+        raise ValueError("Enable code execution on the independent QA agent first")
+    api.execute("""insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval,require_tests)
+      values(?,?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,
       reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,
-      max_minutes=excluded.max_minutes,approval=excluded.approval""",
-      (pid,leader,reviewer or None,rounds,calls,minutes,approval))
+      max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=excluded.require_tests""",
+      (pid,leader,reviewer or None,rounds,calls,minutes,approval,require_tests))
     return team(api,pid)
 
 def create(api,pid,data):
@@ -55,6 +63,8 @@ def create(api,pid,data):
     if mode=="workflow":
         if cfg["reviewer_id"] not in agents or cfg["reviewer_id"]==cfg["leader_id"]:
             raise ValueError("Select an independent QA agent")
+        if cfg.get("require_tests") and "execute" not in json.loads(agents[cfg["reviewer_id"]]["tools"]):
+            raise ValueError("Enable code execution on QA or disable required tests")
         if not set(agents)-{cfg["leader_id"],cfg["reviewer_id"]}:
             raise ValueError("Add at least one executor")
     # Keep configuration and permissions stable even if the team is edited later.
@@ -82,6 +92,7 @@ def chats(api,pid):
         state,control=get_run(api,item["id"])
         item["workflow"]=public_state(state)
         item["control"]=control
+        item["executions"]=api.executions(item["id"])
     return list(reversed(items))
 
 def control(api,pid,tid,action,data=None):
@@ -285,6 +296,7 @@ def run(api,tid):
                     "\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
                     '\nReturn JSON: {"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
                     "\nDependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language.")
+            if cfg.get("require_tests"): prompt+="\nEach step must produce testable Python code; every step requires real unittest validation. Combine non-code planning into executable steps."
             for attempt in range(2):
                 raw=model_json(leader,prompt)
                 try:
@@ -333,55 +345,77 @@ def run(api,tid):
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}")
-                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write"))
+                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute"))
                     step["status"]="reviewing"; save()
                 boundary()
                 api.log(tid,f"Workflow {step['id']}: independent QA")
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
-                # Reserve room for reviewer instructions, response and JSON overhead.
-                # This is intentionally a conservative character estimate, not an
-                # exact tokenizer; larger results are reviewed in complete parts.
-                room=(reviewer["context"]-min(2048,reviewer["context"]//2))*2-len(qa_base)-len(reviewer["prompt"])-2000
-                review_limit=max(1000,min(20000,room))
-                chunks=split_review(current["work"],review_limit)
-                def review_json(prompt):
-                    raw=model_json(reviewer,prompt,token_limit=1024)
-                    try: return review_validate(raw)
-                    except (ValueError,TypeError,KeyError) as e:
-                        return {"verdict":"FAIL","feedback":"Invalid QA response: "+str(e)}
-                if room<1000:
-                    current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The QA prompt and criteria exceed the configured reviewer context. Shorten this step or increase reviewer context for a new task."}
-                elif len(chunks)==1:
-                    qa_prompt=qa_base+"\nExecutor result:\n"+chunks[0]+"\nReview against acceptance criteria. Return JSON verdict PASS or FAIL and concise actionable feedback. Do not claim code execution. FAIL if evidence is missing."
-                    current["review"]=review_json(qa_prompt)
-                else:
-                    parts=current.setdefault("review_parts",[])
-                    current["review_total"]=len(chunks)
-                    save()
-                    # Completed part notes are persistent, including on pause or
-                    # budget exhaustion. One failed part is enough to reject.
-                    for index in range(len(parts),len(chunks)):
-                        if any(p["verdict"]=="FAIL" for p in parts): break
-                        boundary()
-                        api.log(tid,f"Workflow {step['id']}: QA part {index+1}/{len(chunks)}")
-                        context=chunks[index-1][-300:] if index else ""
-                        prompt=qa_base+f"\nPart {index+1} of {len(chunks)} of one deliverable. Prior boundary context: {context}\nFull text of this part:\n{chunks[index]}\nReview local correctness and evidence relevant to the acceptance criteria. Do not reject merely because other parts contain other criteria. Return JSON verdict PASS/FAIL and concrete evidence or issues in feedback (max 800 characters). Do not claim execution."
-                        part=review_json(prompt)
-                        parts.append({"index":index+1,**part})
+                if cfg.get("require_tests"):
+                    if "execution_review" not in current:
+                        api.log(tid,f"Workflow {step['id']}: independent execution")
+                        before=api.executions(tid,reviewer["id"])
+                        baseline=before[-1]["id"] if before else 0
+                        allowance=max(1000,min(20000,(reviewer["context"]-4096)*2-len(qa_base)-len(reviewer["prompt"])-2000))
+                        work=current["work"]
+                        if len(work)>allowance:
+                            evidence="Deliverable too long for safe inline copying; use run_tests on the connected repository (if present)."
+                        else: evidence="Exact executor deliverable:\n"+work
+                        text_agent(reviewer,qa_base+"\n"+evidence+"\nIndependently verify the exact implementation with executable unittest tests. Use run_python_tests with unchanged implementation and your own tests for inline code, or run_tests for the connected repository. Test the acceptance criteria. Do not repair, substitute or invent implementation or test results. A real positive test count is mandatory. Return a short factual summary.",("read","list","execute"))
+                        actual=[r for r in api.executions(tid,reviewer["id"],baseline) if r["tool"] in ("run_tests","run_python_tests")]
+                        latest=actual[-1] if actual else None
+                        passed=bool(latest and latest["status"]=="passed" and latest["test_count"]>0)
+                        current["execution_review"]={"passed":passed,"run_id":latest["id"] if latest else None,
+                            "feedback":f"Execution #{latest['id']}: {latest['status']}; {latest['test_count']} tests. "+latest["output"][-1200:] if latest else "QA did not execute any tests."}
                         save()
-                        if part["verdict"]=="FAIL": break
-                    bad=next((x for x in parts if x["verdict"]=="FAIL"),None)
-                    if bad:
-                        current["review"]={"verdict":"FAIL","feedback":f"QA part {bad['index']}/{len(chunks)}: "+bad["feedback"]}
+                    check=current["execution_review"]
+                    if not check["passed"]:
+                        current["review"]={"verdict":"FAIL","feedback":check["feedback"]}
+                    else: qa_base+="\nVerified runner result: "+check["feedback"]
+                if current.get("review") is None:
+                    # Reserve room for reviewer instructions, response and JSON overhead.
+                    # This is intentionally a conservative character estimate, not an
+                    # exact tokenizer; larger results are reviewed in complete parts.
+                    room=(reviewer["context"]-min(2048,reviewer["context"]//2))*2-len(qa_base)-len(reviewer["prompt"])-2000
+                    review_limit=max(1000,min(20000,room))
+                    chunks=split_review(current["work"],review_limit)
+                    def review_json(prompt):
+                        raw=model_json(reviewer,prompt,token_limit=1024)
+                        try: return review_validate(raw)
+                        except (ValueError,TypeError,KeyError) as e:
+                            return {"verdict":"FAIL","feedback":"Invalid QA response: "+str(e)}
+                    if room<1000:
+                        current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The QA prompt and criteria exceed the configured reviewer context. Shorten this step or increase reviewer context for a new task."}
+                    elif len(chunks)==1:
+                        qa_prompt=qa_base+"\nExecutor result:\n"+chunks[0]+"\nReview against acceptance criteria. Return JSON verdict PASS or FAIL and concise actionable feedback. Do not claim personally executing code; use recorded runner evidence if provided. FAIL if evidence is missing."
+                        current["review"]=review_json(qa_prompt)
                     else:
-                        boundary()
-                        # A global review is required even if every isolated part
-                        # passes; summaries are evidence, not proof of execution.
-                        evidence="\n".join(f"Part {x['index']}: {x['feedback']}" for x in parts)
-                        if len(evidence)>max(2000,room):
-                            current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The cross-part QA evidence exceeds the reviewer context. Split this step or use a larger reviewer context."}
+                        parts=current.setdefault("review_parts",[])
+                        current["review_total"]=len(chunks)
+                        save()
+                        # Completed part notes are persistent, including on pause or
+                        # budget exhaustion. One failed part is enough to reject.
+                        for index in range(len(parts),len(chunks)):
+                            if any(p["verdict"]=="FAIL" for p in parts): break
+                            boundary()
+                            api.log(tid,f"Workflow {step['id']}: QA part {index+1}/{len(chunks)}")
+                            context=chunks[index-1][-300:] if index else ""
+                            prompt=qa_base+f"\nPart {index+1} of {len(chunks)} of one deliverable. Prior boundary context: {context}\nFull text of this part:\n{chunks[index]}\nReview local correctness and evidence relevant to the acceptance criteria. Do not reject merely because other parts contain other criteria. Return JSON verdict PASS/FAIL and concrete evidence or issues in feedback (max 800 characters). Do not claim execution."
+                            part=review_json(prompt)
+                            parts.append({"index":index+1,**part})
+                            save()
+                            if part["verdict"]=="FAIL": break
+                        bad=next((x for x in parts if x["verdict"]=="FAIL"),None)
+                        if bad:
+                            current["review"]={"verdict":"FAIL","feedback":f"QA part {bad['index']}/{len(chunks)}: "+bad["feedback"]}
                         else:
-                            current["review"]=review_json(qa_base+"\nAll parts were reviewed independently. Evidence from each part:\n"+evidence+"\nCheck cross-part consistency and coverage of every acceptance criterion. Return JSON PASS/FAIL and specific feedback. PASS only if the combined evidence supports all criteria; otherwise FAIL. Do not claim execution.")
+                            boundary()
+                            # A global review is required even if every isolated part
+                            # passes; summaries are evidence, not proof of execution.
+                            evidence="\n".join(f"Part {x['index']}: {x['feedback']}" for x in parts)
+                            if len(evidence)>max(2000,room):
+                                current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The cross-part QA evidence exceeds the reviewer context. Split this step or use a larger reviewer context."}
+                            else:
+                                current["review"]=review_json(qa_base+"\nAll parts were reviewed independently. Evidence from each part:\n"+evidence+"\nCheck cross-part consistency and coverage of every acceptance criterion. Return JSON PASS/FAIL and specific feedback. PASS only if the combined evidence supports all criteria; otherwise FAIL. Do not claim execution.")
                 step["status"]="pass" if current["review"]["verdict"]=="PASS" else "fail"
                 api.log(tid,f"Workflow {step['id']}: {step['status'].upper()}")
                 save()
