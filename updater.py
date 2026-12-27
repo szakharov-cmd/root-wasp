@@ -42,8 +42,16 @@ def checkout():
     return git("rev-parse", "HEAD")
 
 def clean():
-    if git("status", "--porcelain", "--untracked-files=normal"):
-        raise ValueError("Local changes detected. Commit or save them yourself before updating.")
+    # Untracked files are not local edits to the distributed application.
+    # git merge --ff-only --no-overwrite-ignore below still rejects collisions
+    # with untracked *and* ignored files; never stash, reset or clean them.
+    changes = git("status", "--porcelain", "--untracked-files=no")
+    if changes:
+        lines = changes.splitlines()
+        details = "\n".join(lines[:12])
+        if len(lines) > 12:
+            details += f"\n... and {len(lines)-12} more"
+        raise ValueError("Local changes detected in tracked files. Save them before updating:\n" + details)
 
 def installed():
     if not (ROOT / ".rootwasp/runtime/bin/ollama").is_file():

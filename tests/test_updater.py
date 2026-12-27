@@ -67,9 +67,56 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(updater.read_status()["state"], "done")
         self.assertFalse(updater.check()["available"])
 
+    def test_untracked_snapshot_does_not_block_update(self):
+        snapshot = self.root / "watch_20261227-160754"
+        snapshot.write_text("GPU snapshot")
+        self.assertTrue(updater.check()["available"])
+        real_run = updater.run
+        def fake_run(args, **kw):
+            if args[0] == "bash":
+                return ""
+            return real_run(args, **kw)
+        with patch.object(updater, "run", side_effect=fake_run):
+            updater.apply(self.new)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.new)
+        self.assertEqual(snapshot.read_text(), "GPU snapshot")
+        self.assertEqual(self.git("status", "--short"), "?? watch_20261227-160754")
+
+    def test_untracked_conflict_refused_and_file_preserved(self):
+        self.git("checkout", "upstream")
+        (self.root / "new.txt").write_text("upstream content")
+        self.git("add", "new.txt")
+        self.git("commit", "-m", "add file")
+        target = self.git("rev-parse", "HEAD")
+        self.git("checkout", "main")
+        (self.root / "new.txt").write_text("user content")
+        with patch.object(updater, "fetch_latest", return_value=target):
+            with self.assertRaisesRegex(ValueError, "new.txt"):
+                updater.apply(target)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual((self.root / "new.txt").read_text(), "user content")
+        self.assertEqual(updater.read_status()["state"], "failed")
+
+    def test_ignored_conflict_refused_and_file_preserved(self):
+        self.git("checkout", "upstream")
+        (self.root / "new.txt").write_text("upstream content")
+        self.git("add", "new.txt")
+        self.git("commit", "-m", "add file")
+        target = self.git("rev-parse", "HEAD")
+        self.git("checkout", "main")
+        # A local ignore rule must not authorize overwriting this file.
+        with (self.root / ".git/info/exclude").open("a") as f:
+            f.write("\nnew.txt\n")
+        (self.root / "new.txt").write_text("ignored user content")
+        with patch.object(updater, "fetch_latest", return_value=target):
+            with self.assertRaisesRegex(ValueError, "new.txt"):
+                updater.apply(target)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual((self.root / "new.txt").read_text(), "ignored user content")
+
     def test_dirty_and_wrong_remote_refused(self):
         (self.root / "app.txt").write_text("local edits")
-        with self.assertRaisesRegex(ValueError, "Local changes"):
+        with self.assertRaisesRegex(ValueError, r"Local changes[\s\S]*app.txt"):
             updater.check()
         self.assertEqual((self.root / "app.txt").read_text(), "local edits")
         self.git("checkout", "--", "app.txt")
