@@ -96,7 +96,7 @@ PartOf=$APP_UNIT
 
 [Service]
 Type=simple
-WorkingDirectory="$APP"
+WorkingDirectory=$APP
 ExecStart="$RUNTIME/bin/ollama" serve
 Environment="HOME=$OLLAMA_HOME"
 Environment="OLLAMA_MODELS=$OLLAMA_MODELS_DIR"
@@ -122,7 +122,7 @@ After=$MODEL_UNIT
 
 [Service]
 Type=simple
-WorkingDirectory="$APP"
+WorkingDirectory=$APP
 ExecStart="$PY" "$APP/server.py"
 Environment=STUDIO_PORT=$APP_PORT
 Environment=STUDIO_OLLAMA_PORT=$MODEL_PORT
@@ -135,7 +135,10 @@ WantedBy=default.target
 UNIT
 systemctl --user daemon-reload
 systemctl --user enable "$APP_UNIT"
-systemctl --user restart "$APP_UNIT"
+if ! systemctl --user restart "$APP_UNIT"; then
+    systemctl --user status "$APP_UNIT" "$MODEL_UNIT" --no-pager >&2 || true
+    die "Service startup failed. Existing Ollama runtime and data are preserved."
+fi
 # Restarting the app propagates to the private Ollama via PartOf=.
 systemctl --user is-active --quiet "$APP_UNIT" || die 'RootWasp service failed to start.'
 ready=0

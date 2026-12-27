@@ -120,6 +120,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.app / "data").exists())
         self.assertTrue((self.external / "keep").exists())
 
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "requires real systemd parser")
+    def test_generated_units_are_valid(self):
+        self.run_script("install.sh", "--no-model")
+        # A mocked systemctl cannot detect invalid unit syntax. Run the actual
+        # systemd parser offline (the test environment lacks a user manager).
+        result = subprocess.run(
+            ["systemd-analyze", "verify", str(self.units / "root-wasp.service"),
+             str(self.units / "root-wasp-ollama.service")],
+            text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_recovers_old_invalid_units_without_downloading_again(self):
+        self.run_script("install.sh", "--no-model")
+        for unit in ("root-wasp.service", "root-wasp-ollama.service"):
+            f = self.units / unit
+            f.write_text(f.read_text().replace(f"WorkingDirectory={self.app}",
+                                                f'WorkingDirectory="{self.app}"'))
+        self.run_script("install.sh", "--no-model")
+        for unit in ("root-wasp.service", "root-wasp-ollama.service"):
+            self.assertIn(f"WorkingDirectory={self.app}\n", (self.units / unit).read_text())
+        self.assertEqual(self.downloads.read_text(), "download\n")
+
     def test_foreign_unit_is_preserved(self):
         self.units.mkdir(parents=True)
         f = self.units / "root-wasp.service"

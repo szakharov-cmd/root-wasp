@@ -37,7 +37,10 @@ check_unit() {
         die "$unit is already active without an owned unit file."
     fi
     if [[ -e "$file" || -L "$file" ]]; then
-        [[ -f "$file" && ! -L "$file" ]] && grep -Fxq "WorkingDirectory=\"$APP\"" "$file" ||
+        # Accept the previous quoted directive for recovery from v1's invalid
+        # unit file, as well as the correct systemd absolute-path syntax.
+        [[ -f "$file" && ! -L "$file" ]] &&
+            { grep -Fxq "WorkingDirectory=$APP" "$file" || grep -Fxq "WorkingDirectory=\"$APP\"" "$file"; } ||
             die "$unit does not belong to this checkout; it will not be modified."
     fi
 }
