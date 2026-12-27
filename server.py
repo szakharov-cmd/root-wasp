@@ -13,13 +13,14 @@ import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 import updater
 import workflow
 import runner
 import workspace
 import jobs
 import game
+import project_env
 from jobs import TaskStopped
 import sys
 
@@ -56,6 +57,7 @@ def init():
           output text not null, duration real not null, created real not null)""")
         workflow.init(c)
         workspace.init(c)
+        project_env.init(c)
         c.execute('''create table if not exists game_builds(id integer primary key, project_id integer not null, task_id integer not null, filename text not null, file_key text not null, size integer not null, engine_version text not null, created real not null)''')
         c.execute("update tasks set status='interrupted' where status in ('running','queued')")
 
@@ -207,6 +209,10 @@ def executions(tid, agent_id=None, after=0):
     return rows(sql+" order by id",args)
 
 def execute_code(agent, tid, name, args, permissions, deadline):
+    if one("select project_id from tasks where id=?",(tid,))["project_id"]!=agent["project_id"]:raise ValueError("Task belongs to another project")
+    cap="godot" if name in game.TOOLS else "python"
+    project_env.require(sys.modules[__name__],agent["project_id"],cap)
+    if ("godot" if cap=="godot" else "execute") not in permissions:raise ValueError("Execution permission denied")
     root=None
     if name=="run_tests" and "read" in permissions:
         root=project_repo(agent["project_id"])
@@ -307,12 +313,14 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     if agent["model"] not in installed: raise ValueError("Model not installed locally or Ollama offline")
     available=rows("select id,name,role from agents where project_id=? and id!=?",(agent["project_id"],agent["id"]))
     project=one("select * from projects where id=?",(agent["project_id"],))
-    permissions=json.loads(agent["tools"])
+    env=project_env.get(sys.modules[__name__],agent["project_id"])
+    permissions=project_env.allowed(env,json.loads(agent["tools"]))
     tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
     if "write" in permissions: tools.append(EDIT_TOOL)
     if "execute" in permissions: tools+=EXEC_TOOLS
     if "godot" in permissions and "read" in permissions: tools+=GODOT_TOOLS
     system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
+    system+="\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+". Do not claim access to unavailable tools."
     if "execute" in permissions: system+="\nUse execution tools for real Python validation. Sandbox has no network; repository tests are read-only. Report actual test count and output, never invent a pass."
     if "godot" in permissions: system+="\nThis is a Godot 4 GDScript project. Use actual project files via list/read/write. Save .gd/.tscn files in the managed repository, never only in chat. godot_check imports and starts the actual project; godot_test runs independent GDScript assertions. Do not claim a visual playtest."
     history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid)) if history_enabled else []
@@ -426,6 +434,7 @@ def run_task(tid):
 
 def start_game_job(pid,kind):
     if kind not in ("godot_check","godot_build","source_zip"): raise ValueError("Invalid game operation")
+    project_env.require(sys.modules[__name__],pid,"godot")
     game.require_idle(sys.modules[__name__],pid)
     game.game_root(project_repo(pid))
     tid=execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",(pid,0,{"godot_check":"Godot: проверка запуска","godot_build":"Godot: сборка PCK","source_zip":"Godot: архив исходников"}[kind],time.time(),"game"))
@@ -524,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 if self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError("JSON required")
                 n=int(self.headers.get("Content-Length",0))
-                limit=12*1024**2 if re.fullmatch(r"/api/projects/\d+/game/upload",path) else (512*1024 if re.fullmatch(r"/api/projects/\d+/game/file",path) else MAX_BODY)
+                limit=12*1024**2 if re.fullmatch(r"/api/projects/\d+/(?:game|files)/upload",path) else (512*1024 if re.fullmatch(r"/api/projects/\d+/(?:game|files)/file",path) else MAX_BODY)
                 if n>limit or n<1: raise ValueError("Invalid body size")
                 data=json.loads(self.rfile.read(n))
             if path=="/api/update/status" and not post:
@@ -547,12 +556,23 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/status" and not post:
                 hw=hardware(); m=models()
                 self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1,"runner":runner.status()}); return
+            if path=="/api/environments" and not post:
+                self.send_json(project_env.catalog());return
             if path=="/api/projects":
                 if post:
                     name=str(data.get("name","")).strip()
                     if not name: raise ValueError("Project name required")
-                    self.send_json({"id":execute("insert into projects(name,description) values(?,?)",(name[:100],str(data.get("description",""))[:3000]))},201)
-                else:self.send_json(rows("select * from projects where deleted=0 order by id"))
+                    config=project_env.normalize(data.get("environment",{"profile":"general"}))
+                    pid=execute("insert into projects(name,description,environment) values(?,?,?)",(name[:100],str(data.get("description",""))[:3000],json.dumps(config)))
+                    if data.get("create_workspace") is True:
+                        try:project_env.init_workspace(sys.modules[__name__],pid)
+                        except Exception:
+                            execute("delete from projects where id=?",(pid,));raise
+                    self.send_json({"id":pid},201)
+                else:
+                    items=rows("select * from projects where deleted=0 order by id")
+                    for item in items:item["environment"]=project_env.get(sys.modules[__name__],item["id"])
+                    self.send_json(items)
                 return
             if path=="/api/trash" and not post:
                 self.send_json(rows("select * from projects where deleted=1 order by id")); return
@@ -563,9 +583,35 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(workspace.trash(sys.modules[__name__],int(trash_match[1]),trash_match[2]=="trash")); return
             pid_match=re.match(r"/api/projects/(\d+)(?:/|$)",path)
             if pid_match: one("select id from projects where id=? and deleted=0",(int(pid_match[1]),))
+            env_match=re.fullmatch(r"/api/projects/(\d+)/environment",path)
+            if env_match:
+                pid=int(env_match[1]);api=sys.modules[__name__]
+                self.send_json(project_env.update(api,pid,data) if post else project_env.status(api,pid));return
+            download=re.fullmatch(r"/api/projects/(\d+)/files/download",path)
+            if download and not post:
+                pid=int(download[1]);api=sys.modules[__name__]
+                name=parse_qs(urlparse(self.path).query).get("path",[""])[0]
+                root=project_repo(pid);f=game.path(api,root,name)
+                if not f.is_file() or f.stat().st_size>game.MAX_GAME_BYTES:raise ValueError("File unavailable or too large")
+                filename=re.sub(r"[^a-zA-Z0-9._-]","_",f.name) or "file"
+                self.send_response(200);self.send_header("Content-Type","application/octet-stream");self.send_header("Content-Disposition",f'attachment; filename="{filename}"');self.send_header("Content-Length",str(f.stat().st_size));self.send_header("X-Content-Type-Options","nosniff");self.end_headers()
+                with f.open("rb") as stream:shutil.copyfileobj(stream,self.wfile)
+                return
+            fm=re.fullmatch(r"/api/projects/(\d+)/files(?:/(init|adopt|file|upload|checkpoint|restore))?",path)
+            if fm:
+                pid=int(fm[1]);action=fm[2];api=sys.modules[__name__]
+                if not post and not action:self.send_json(game.info(api,pid,include_engine=False));return
+                if post:
+                    if action=="init":self.send_json(project_env.init_workspace(api,pid));return
+                    if action=="adopt":self.send_json(project_env.adopt(api,pid));return
+                    if action=="file":self.send_json(game.save_file(api,pid,data) if "content" in data else game.read_file(api,pid,data["path"]));return
+                    if action=="upload":self.send_json(game.save_file(api,pid,data,True));return
+                    if action=="checkpoint":self.send_json(game.checkpoint(api,pid,data.get("message","")));return
+                    if action=="restore":self.send_json(game.restore_checkpoint(api,pid,data.get("revision")));return
             gm=re.fullmatch(r"/api/projects/(\d+)/game(?:/(init|adopt|team|file|upload|checkpoint|restore|check|build|source))?",path)
             if gm:
                 pid=int(gm[1]);action=gm[2];api=sys.modules[__name__]
+                project_env.require(api,pid,"godot")
                 if not post and not action:
                     info=game.info(api,pid)
                     info["builds"]=rows("select id,task_id,filename,size,engine_version,created from game_builds where project_id=? order by id desc",(pid,))
@@ -649,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
                     if data.get("mode")=="local":
                         p=pathlib.Path(str(data.get("path",""))).expanduser().resolve()
                         if not (p/".git").exists(): raise ValueError("Choose a local Git checkout")
+                        if p.is_relative_to((DATA/"repos").resolve()) and p!=(DATA/"repos"/str(pid)).resolve():raise ValueError("This directory belongs to another managed workspace")
                         if p==pathlib.Path.home() or p==pathlib.Path("/"): raise ValueError("Choose a dedicated checkout")
                         execute("update projects set repo=? where id=?",(str(p),pid)); self.send_json({"path":str(p)})
                     else:self.send_json({"path":clone_repo(pid,str(data.get("url","")))})

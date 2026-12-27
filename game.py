@@ -19,8 +19,8 @@ TOOLS=("godot_check","godot_test")
 MAX_ASSET=8*1024**2
 MAX_GAME_BYTES=128*1024**2
 MAX_PACK=128*1024**2
-ASSETS={".png",".jpg",".jpeg",".webp",".wav",".ogg",".flac",".ttf",".otf"}
-TEXT={".gd",".tscn",".tres",".godot",".cfg",".gdshader",".json",".md",".txt",".csv",".svg",".gitignore",".gitattributes",".uid",".import"}
+ASSETS={".png",".jpg",".jpeg",".webp",".wav",".ogg",".flac",".ttf",".otf",".blend",".kra",".xcf",".psd",".pdf",".svg"}
+TEXT={".gd",".tscn",".tres",".godot",".cfg",".gdshader",".json",".md",".txt",".csv",".svg",".gitignore",".gitattributes",".uid",".import",".py",".toml",".yaml",".yml",".js",".ts",".html",".css",".sql",".xml",".ini",".sh",".rs",".go",".java",".cpp",".h",".c",".cs",".rst"}
 PRESET='''[preset.0]
 name="RootWasp Linux Pack"
 platform="Linux"
@@ -88,7 +88,7 @@ def git(root,*args):
     except (OSError,subprocess.SubprocessError) as e:
         raise ValueError("Git: "+str(getattr(e,"stderr",None) or e)[:1000]) from e
 
-def init_project(api,pid):
+def init_project(api,pid,extra=None):
     require_idle(api,pid)
     p=api.one("select * from projects where id=?",(pid,))
     if p["repo"]: raise ValueError("A repository is already attached; use it or create a separate project")
@@ -103,6 +103,7 @@ def init_project(api,pid):
         (dest/".gitignore").write_text(".godot/\n.env*\n*.pck\n*.tmp\n")
         (dest/"README.md").write_text("# Game project\nOpen project.godot in Godot 4. The starter scene moves a circle with arrow keys.\n")
         (dest/"assets").mkdir(); (dest/"tests").mkdir()
+        if extra:extra(dest)
         git(dest,"init"); git(dest,"add","-A");git(dest,"commit","-m","Initialize Godot project")
         api.execute("update projects set repo=? where id=?",(str(dest),pid))
         return {"path":str(dest)}
@@ -192,14 +193,15 @@ def save_file(api,pid,data,upload=False):
         if os.path.exists(tmp):os.unlink(tmp)
     return {"path":str(p.relative_to(root)),"sha":hashlib.sha256(raw).hexdigest()}
 
-def info(api,pid):
+def info(api,pid,include_engine=True):
+    engine_info=status(api.ROOT) if include_engine else None
     p=api.one("select repo from projects where id=?",(pid,))
-    if not p["repo"]:return {"connected":False,"godot":False,"managed":False,"files":[],"changes":"","commits":"","engine":status(api.ROOT)}
+    if not p["repo"]:return {"connected":False,"godot":False,"managed":False,"files":[],"changes":"","commits":"","engine":engine_info}
     root=api.project_repo(pid)
     try: changes=git(root,"status","--short");commits=git(root,"log","-8","--oneline")
     except ValueError: changes="";commits=""
     return {"connected":True,"godot":(root/"project.godot").is_file(),"managed":root==(api.DATA/"repos"/str(pid)).resolve(),
-            "path":str(root),"files":files(root),"changes":changes[:12000],"commits":commits[:4000],"engine":status(api.ROOT)}
+            "path":str(root),"files":files(root),"changes":changes[:12000],"commits":commits[:4000],"engine":engine_info}
 
 def checkpoint(api,pid,message):
     require_idle(api,pid);root=managed(api,pid)

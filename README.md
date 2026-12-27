@@ -314,3 +314,48 @@ Godot-тесты вместо Python-тестов. Каждый программ
 визуальный редактор сцен, не генератор продакшен-арта и не самостоятельный
 Steam-релиз: PCK требует движок. Standalone-экспорт с шаблонами и интерактивное
 тестирование в UI пока не поддерживаются.
+
+## Project-specific environments
+
+RootWasp is not tied to Godot. New projects select an environment profile in the
+creation form and can optionally initialize an independent Git workspace.
+Existing installations migrate automatically using their agent permissions,
+QA requirements and the presence of a root `project.godot` file.
+
+| Profile | Workspace and tools |
+| --- | --- |
+| General / assistant | README and shared project documents; file tools and delegation |
+| Python / software | Python starter, unittest example, sandboxed execution and optional required Python QA |
+| 2D game / Godot | Godot 4 starter, GDScript checks, tests, game builds |
+| Design / visual assets | Design brief, assets and deliverables; SVG/text editing, asset import/download; detection of Inkscape, Krita, Blender and GIMP |
+| Custom | Choose any combination of Python, Godot and design capabilities |
+
+Open **Окружение** to view and change the configuration and see runtime
+availability. The workspace files, Git history, existing team and models remain
+unchanged when switching profiles; a template is applied only when initializing
+an empty workspace. Finish or stop active jobs before changing an environment.
+If the team requires a test mode, disable/change that requirement in the team
+settings before removing its runtime capability. Historical workflows cannot be
+extended under a different saved environment.
+
+Open **Файлы** (or **Дизайн и файлы**) to create/import a workspace, browse files,
+edit supported text formats, upload assets (up to 8 MiB), download assets and
+create/restore Git checkpoints. The original source is preserved when importing
+a local checkout. To clone an existing GitHub repository, leave automatic
+workspace initialization unchecked when creating the project.
+
+Runtimes are shared on the machine to save disk space and RAM, but agent tools
+are allowed only if both the project capability and the agent's permission
+permit them. Python and Godot execute in the existing Bubblewrap sandbox, with
+no host fallback; installing an engine does not grant agents access to it in
+other projects. This is capability isolation, not a separate container or
+package environment per project. Godot remains optional:
+`./install.sh --no-model --with-godot`. Design editors are detected in PATH
+and operated manually; this release does not install or automate these GUI
+applications, generate raster artwork, or provide a general shell.
+
+Extension points: `project_env.py` registers profiles and capability metadata,
+`server.py` enforces runtime permissions, and adapters provide scoped tools.
+Adding a new executable capability requires an explicit backend adapter,
+permission checks and an isolated runner; arbitrary shell commands are not
+accepted as environment definitions.

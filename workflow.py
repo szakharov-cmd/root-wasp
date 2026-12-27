@@ -2,6 +2,7 @@
 import json
 import re
 import time
+import project_env
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
@@ -50,6 +51,7 @@ def save_team(api,pid,data):
     if require_godot not in (0,1) or (require_godot and require_tests):raise ValueError("Choose only one required test mode")
     if require_godot and (not reviewer or not {"godot","read"}.issubset(json.loads(api.one("select tools from agents where id=?",(reviewer,))["tools"]))):
         raise ValueError("Enable Godot and read tools on independent QA")
+    project_env.validate_gates(project_env.get(api,pid),{"require_tests":require_tests,"require_godot":require_godot})
     api.execute("""insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval,require_tests,require_godot)
       values(?,?,?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,
       reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,
@@ -66,7 +68,9 @@ def create(api,pid,data):
     if not prompt or len(prompt)>12000: raise ValueError("Enter a task of up to 12000 characters")
     agents={a["id"]:a for a in api.rows("select * from agents where project_id=?",(pid,))}
     if cfg["leader_id"] not in agents: raise ValueError("Leader unavailable")
+    env=project_env.get(api,pid)
     if mode=="workflow":
+        project_env.validate_gates(env,cfg)
         if cfg["reviewer_id"] not in agents or cfg["reviewer_id"]==cfg["leader_id"]:
             raise ValueError("Select an independent QA agent")
         if cfg.get("require_tests") and "execute" not in json.loads(agents[cfg["reviewer_id"]]["tools"]):
@@ -78,7 +82,7 @@ def create(api,pid,data):
         if not set(agents)-{cfg["leader_id"],cfg["reviewer_id"]}:
             raise ValueError("Add at least one executor")
     # Keep configuration and permissions stable even if the team is edited later.
-    state={"config":cfg, "agents":{str(k):v for k,v in agents.items()}, "phase":"plan" if mode=="workflow" else "discussion",
+    state={"environment":env,"config":cfg, "agents":{str(k):v for k,v in agents.items()}, "phase":"plan" if mode=="workflow" else "discussion",
            "steps":[], "approved":False,"metrics":{},"calls":0,"active_seconds":0,"error":"",
            "repo":api.one("select repo from projects where id=?",(pid,))["repo"]}
     with api.db() as c:
@@ -114,6 +118,10 @@ def control(api,pid,tid,action,data=None):
         r=c.execute("select * from team_runs where task_id=?",(tid,)).fetchone()
         state=json.loads(r["state"]); status=task["status"]
         enqueue=False
+        if action in ("approve","resume","extend"):
+            env=project_env.get(api,pid,c)
+            if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
+            if task["mode"]=="workflow":project_env.validate_gates(env,state["config"])
         if action=="approve" and status=="waiting_approval":
             state["approved"]=True
             c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
@@ -299,6 +307,9 @@ def run(api,tid):
     try:
         api.log(tid,"Workflow started","task_start",leader["id"])
         boundary()
+        env=project_env.get(api,task["project_id"])
+        if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
+        if task["mode"]=="workflow":project_env.validate_gates(env,cfg)
         if task["mode"]=="discussion":
             result=text_agent(leader,task["prompt"],("read","list"),history=True)
             state["phase"]="done"; save("done",result); return
@@ -307,12 +318,12 @@ def run(api,tid):
             allowed={k:v for k,v in allowed.items() if {"read","list","write","godot"}.issubset(json.loads(v["tools"]))}
             if not allowed:raise ValueError("Godot workflow requires an executor with read, list, write and Godot permissions")
         if not state["steps"]:
-            roster=json.dumps([{"agent_id":a["id"],"name":a["name"],"role":a["role"],"tools":json.loads(a["tools"])} for a in allowed.values()],ensure_ascii=False)
+            roster=json.dumps([{"agent_id":a["id"],"name":a["name"],"role":a["role"],"tools":project_env.allowed(env,json.loads(a["tools"]))} for a in allowed.values()],ensure_ascii=False)
             project=api.one("select * from projects where id=?",(task["project_id"],))
             history=api.rows("select prompt,result from tasks where project_id=? and mode in ('workflow','discussion') and status='done' and id!=? order by id desc limit 3",(task["project_id"],tid))
             context="\n".join(f"Previous request: {x['prompt'][:1000]}\nResult: {x['result'][:2000]}" for x in reversed(history))[:6000]
             prompt=("Plan 1–6 ordered tasks for the requested project.\nProject: "+project["name"]+" "+project["description"]+"\nRecent completed chat:\n"+context+
-                    "\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
+                    "\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+"\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
                     '\nReturn JSON: {"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
                     "\nDependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language.")
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
