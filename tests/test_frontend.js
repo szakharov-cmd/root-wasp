@@ -29,4 +29,10 @@ vm.runInContext("state.tab='trash';state.trash=[{id:2,name:'Trash',description:'
 assert.match(node('#content').innerHTML,/data-purge="2"/);
 vm.runInContext("state.tab='agents';render()",context);assert.match(node('#content').innerHTML,/Настроить команду/);
 vm.runInContext("state.tab='system';render()",context);assert.match(node('#content').innerHTML,/Исполнитель кода/);
+vm.runInContext("state.tab='game';state.game={connected:false,engine:{installed:false,sandbox:true},files:[]};render()",context);
+assert.match(node('#content').innerHTML,/Создать проект Godot/);
+vm.runInContext("state.game={connected:true,godot:true,managed:true,engine:{installed:true,sandbox:true,version:'4.5',path:'/usr/bin/godot'},path:'/tmp/game',files:[{path:'main.gd',size:50,text:true}],builds:[{id:1,task_id:1,filename:'game.pck',size:800,created:3,engine_version:'4.5'}],changes:' M main.gd',commits:'abcd123 Initial'};render()",context);
+assert.match(node('#content').innerHTML,/data-game-file="main.gd"/);
+assert.match(node('#content').innerHTML,/game\/builds\/1\/download/);
+assert.match(node('#content').innerHTML,/data-act="game-restore"/);
 console.log('Frontend render smoke check passed');

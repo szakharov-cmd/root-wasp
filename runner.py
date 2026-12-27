@@ -64,7 +64,7 @@ def excluded(name):
     return (name in IGNORE or low.startswith(".env") or low in {"credentials", "secrets"}
             or low.endswith((".pem", ".key", ".p12", ".pfx")))
 
-def snapshot(root, dest):
+def snapshot(root, dest, max_bytes=MAX_BYTES, max_files=MAX_FILES):
     """Copy only bounded regular files; do not expose live repository or links."""
     count = total = 0
     for base, dirs, files in os.walk(root, followlinks=False):
@@ -80,11 +80,11 @@ def snapshot(root, dest):
                 info = os.fstat(f.fileno())
                 if not stat.S_ISREG(info.st_mode): continue
                 count += 1
-                if count > MAX_FILES or info.st_size > MAX_BYTES-total:
-                    raise ValueError("Repository snapshot exceeds 1000 files or 64 MiB; use a smaller Python project")
-                data = f.read(MAX_BYTES-total+1)
+                if count > max_files or info.st_size > max_bytes-total:
+                    raise ValueError(f"Repository snapshot exceeds {max_files} files or {max_bytes//1024**2} MiB")
+                data = f.read(max_bytes-total+1)
                 total += len(data)
-                if total > MAX_BYTES: raise ValueError("Repository snapshot exceeds 64 MiB")
+                if total > max_bytes: raise ValueError("Repository snapshot exceeds byte limit")
                 (target / name).write_bytes(data)
 
 def source(value):

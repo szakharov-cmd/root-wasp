@@ -25,6 +25,8 @@ def init(c):
     columns={r[1] for r in c.execute("pragma table_info(project_team)")}
     if "require_tests" not in columns:
         c.execute("alter table project_team add column require_tests integer not null default 0")
+    if "require_godot" not in columns:
+        c.execute("alter table project_team add column require_godot integer not null default 0")
 
 def team(api,pid):
     r=api.rows("select * from project_team where project_id=?",(pid,))
@@ -44,11 +46,15 @@ def save_team(api,pid,data):
     if require_tests not in (0,1): raise ValueError("Invalid testing option")
     if require_tests and (not reviewer or "execute" not in json.loads(api.one("select tools from agents where id=?",(reviewer,))["tools"])):
         raise ValueError("Enable code execution on the independent QA agent first")
-    api.execute("""insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval,require_tests)
-      values(?,?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,
+    require_godot=int(data.get("require_godot",False))
+    if require_godot not in (0,1) or (require_godot and require_tests):raise ValueError("Choose only one required test mode")
+    if require_godot and (not reviewer or not {"godot","read"}.issubset(json.loads(api.one("select tools from agents where id=?",(reviewer,))["tools"]))):
+        raise ValueError("Enable Godot and read tools on independent QA")
+    api.execute("""insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval,require_tests,require_godot)
+      values(?,?,?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,
       reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,
-      max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=excluded.require_tests""",
-      (pid,leader,reviewer or None,rounds,calls,minutes,approval,require_tests))
+      max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=excluded.require_tests,require_godot=excluded.require_godot""",
+      (pid,leader,reviewer or None,rounds,calls,minutes,approval,require_tests,require_godot))
     return team(api,pid)
 
 def create(api,pid,data):
@@ -65,6 +71,10 @@ def create(api,pid,data):
             raise ValueError("Select an independent QA agent")
         if cfg.get("require_tests") and "execute" not in json.loads(agents[cfg["reviewer_id"]]["tools"]):
             raise ValueError("Enable code execution on QA or disable required tests")
+        if cfg.get("require_godot"):
+            if not {"godot","read"}.issubset(json.loads(agents[cfg["reviewer_id"]]["tools"])):
+                raise ValueError("Enable Godot and read tools on QA")
+            api.game.game_root(api.project_repo(pid))
         if not set(agents)-{cfg["leader_id"],cfg["reviewer_id"]}:
             raise ValueError("Add at least one executor")
     # Keep configuration and permissions stable even if the team is edited later.
@@ -139,9 +149,10 @@ def control(api,pid,tid,action,data=None):
                     review=last["review"]
                     # Older releases rejected long artifacts without asking QA.
                     # Re-review that exact immutable result rather than coding again.
-                    if review.get("code")=="review_limit" or review.get("feedback","").startswith("Result is too long to review safely"):
+                    if review.get("code") in ("review_limit","execution_infrastructure") or review.get("feedback","").startswith("Result is too long to review safely"):
                         last.setdefault("review_history",[]).append(review)
                         last["review"]=None
+                        if review.get("code")=="execution_infrastructure":last.pop("execution_review",None)
                         pending["status"]="reviewing"
             state["error"]=""
             state["phase"]="execution" if state["steps"] else "plan"
@@ -292,8 +303,11 @@ def run(api,tid):
             result=text_agent(leader,task["prompt"],("read","list"),history=True)
             state["phase"]="done"; save("done",result); return
         allowed={int(k):v for k,v in agents.items() if int(k) not in (cfg["leader_id"],cfg["reviewer_id"])}
+        if cfg.get("require_godot"):
+            allowed={k:v for k,v in allowed.items() if {"read","list","write","godot"}.issubset(json.loads(v["tools"]))}
+            if not allowed:raise ValueError("Godot workflow requires an executor with read, list, write and Godot permissions")
         if not state["steps"]:
-            roster=json.dumps([{"agent_id":a["id"],"name":a["name"],"role":a["role"]} for a in allowed.values()],ensure_ascii=False)
+            roster=json.dumps([{"agent_id":a["id"],"name":a["name"],"role":a["role"],"tools":json.loads(a["tools"])} for a in allowed.values()],ensure_ascii=False)
             project=api.one("select * from projects where id=?",(task["project_id"],))
             history=api.rows("select prompt,result from tasks where project_id=? and mode in ('workflow','discussion') and status='done' and id!=? order by id desc limit 3",(task["project_id"],tid))
             context="\n".join(f"Previous request: {x['prompt'][:1000]}\nResult: {x['result'][:2000]}" for x in reversed(history))[:6000]
@@ -301,6 +315,7 @@ def run(api,tid):
                     "\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
                     '\nReturn JSON: {"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
                     "\nDependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language.")
+            if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
             if cfg.get("require_tests"): prompt+="\nEach step must produce testable Python code; every step requires real unittest validation. Combine non-code planning into executable steps."
             for attempt in range(2):
                 raw=model_json(leader,prompt)
@@ -351,12 +366,32 @@ def run(api,tid):
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
                     sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
-                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute"))
+                    if cfg.get("require_godot"):prompt+="\nImplement the actual Godot project files using write_file. Inspect existing files first; keep the project runnable. Use godot_check after changes. Return a concise list of changed paths and limitations."
+                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute","godot"))
                     step["status"]="reviewing"; save()
                     api.artifact(tid,f"step:{step['id']}:{len(attempts)}",step["id"]+f"-attempt-{len(attempts)}.md","deliverable",current["work"],step["agent_id"])
                 boundary()
                 api.log(tid,f"Workflow {step['id']}: independent QA","handoff",source=step["agent_id"],target=reviewer["id"])
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
+                if cfg.get("require_godot"):
+                    if "execution_review" not in current:
+                        api.log(tid,f"Workflow {step['id']}: independent Godot tests")
+                        before=api.executions(tid,reviewer["id"])
+                        baseline=before[-1]["id"] if before else 0
+                        text_agent(reviewer,qa_base+"\nExecutor report (not proof): "+current["work"][:6000]+"\nRead the actual project files. Call godot_test with an independent GDScript script extending SceneTree, using real assertions against the actual code/scenes. On success print ROOTWASP_TESTS_PASSED: N with the positive number of assertions and quit(0); on any failure quit(1). The tool also imports and smoke-runs the project. Do not repair or substitute implementation. A passing recorded Godot test is mandatory.",("read","list","godot"))
+                        actual=[r for r in api.executions(tid,reviewer["id"],baseline) if r["tool"] in ("godot_check","godot_test")]
+                        latest=actual[-1] if actual else None
+                        passed=bool(latest and latest["tool"]=="godot_test" and latest["status"]=="passed" and latest["test_count"]>0)
+                        current["execution_review"]={"passed":passed,"infrastructure":bool(latest and latest["status"]=="error"),"run_id":latest["id"] if latest else None,
+                            "feedback":f"Godot run #{latest['id']}: {latest['status']}; {latest['test_count']} assertions. "+latest["output"][-1200:] if latest else "QA did not execute Godot tests."}
+                        save()
+                    check=current["execution_review"]
+                    if not check["passed"]:
+                        current["review"]={"verdict":"FAIL","feedback":check["feedback"]}
+                        if check.get("infrastructure"):
+                            current["review"]["code"]="execution_infrastructure"
+                            step["status"]="fail";state["phase"]="needs_review";save("needs_review",report());return
+                    else:qa_base+="\nRecorded Godot validation: "+check["feedback"]
                 if cfg.get("require_tests"):
                     if "execution_review" not in current:
                         api.log(tid,f"Workflow {step['id']}: independent execution")

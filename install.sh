@@ -4,13 +4,15 @@ source "$(dirname -- "$0")/lifecycle.sh"
 
 model=auto
 noninteractive=0
+with_godot=0
 while (($#)); do
     case "$1" in
         --non-interactive) noninteractive=1; shift ;;
         --no-model) model=none; shift ;;
+        --with-godot) with_godot=1; shift ;;
         --model) (($# >= 2)) || die '--model needs a tag'; model="$2"; shift 2 ;;
         -h|--help)
-            echo 'Usage: ./install.sh [--no-model | --model MODEL]'
+            echo 'Usage: ./install.sh [--no-model | --model MODEL] [--with-godot]'
             echo 'Installs a private local Ollama runtime and RootWasp user services.'
             exit 0 ;;
         *) die "Unknown option: $1" ;;
@@ -80,6 +82,31 @@ if [[ ! -x "$RUNTIME/bin/ollama" ]]; then
     [[ -x "$tmp/unpacked/bin/ollama" ]] || die 'Ollama archive layout is unexpected.'
     mv -- "$tmp/unpacked" "$RUNTIME"
     cleanup; tmp=
+fi
+
+# Optional private Godot 4 editor for game projects; no system-wide writes.
+if ((with_godot)) && [[ ! -x "$STATE/godot/godot" ]]; then
+    [[ "$arch" == amd64 ]] || die 'Private Godot download is currently x86_64 only; install Godot 4 from your distribution instead.'
+    [[ ! -e "$STATE/godot" && ! -L "$STATE/godot" ]] || die 'Incomplete Godot directory; inspect it before reinstalling.'
+    tmp="$(mktemp -d "$STATE/godot-download.XXXXXXXX")"
+    asset=Godot_v4.5.1-stable_linux.x86_64.zip
+    echo 'Downloading pinned Godot 4.5.1 editor (no export templates)...'
+    curl --fail --location --show-error --proto '=https' --proto-redir '=https' --retry 2 \
+        "https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/$asset" -o "$tmp/editor.zip"
+    python3 - "$tmp" <<'PYGODOT'
+import hashlib, pathlib, sys, zipfile
+root=pathlib.Path(sys.argv[1]);archive=root/"editor.zip"
+with archive.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest() if hasattr(hashlib,"file_digest") else hashlib.sha256(f.read()).hexdigest()
+if digest!="02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd":
+    raise SystemExit("Godot checksum mismatch; refusing to install")
+(root/"godot").mkdir()
+with zipfile.ZipFile(archive) as z, z.open("Godot_v4.5.1-stable_linux.x86_64") as src, (root/"godot/godot").open("wb") as out:
+    import shutil
+    shutil.copyfileobj(src,out)
+(root/"godot/godot").chmod(0o755)
+PYGODOT
+    mv -- "$tmp/godot" "$STATE/godot"
+    cleanup;tmp=
 fi
 
 # Avoid reusing an unrelated HTTP server or modifying a user's existing Ollama.

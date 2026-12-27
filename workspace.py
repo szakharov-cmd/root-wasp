@@ -2,6 +2,7 @@
 import json
 import hashlib
 import pathlib
+import shutil
 import re
 import subprocess
 import time
@@ -123,10 +124,17 @@ def purge(api,pid,confirmation):
             c.execute(f"delete from {table} where task_id in (select id from tasks where project_id=?)",(pid,))
         # Keep IDs reserved so a previously queued worker can never pick up a new task with the same ID.
         c.execute("update tasks set agent_id=0,prompt='',result='',logs='[]',status='deleted',mode='direct',archived=1,stop_requested=1 where project_id=?",(pid,))
+        if c.execute("select 1 from sqlite_master where type='table' and name='game_builds'").fetchone():c.execute("delete from game_builds where project_id=?",(pid,))
         c.execute("delete from project_team where project_id=?",(pid,))
         c.execute("delete from agents where project_id=?",(pid,))
         c.execute("update projects set name='Deleted project',description='',repo='',deleted=2 where id=?",(pid,))
-    return {"id":pid,"preserved_repo":project["repo"]}
+    builds=api.DATA/"builds"/str(pid)
+    preserved=""
+    try:
+        if builds.is_dir() and not builds.is_symlink() and not builds.parent.is_symlink():shutil.rmtree(builds)
+        elif builds.exists() or builds.is_symlink():preserved=str(builds)
+    except OSError:preserved=str(builds)
+    return {"id":pid,"preserved_repo":project["repo"],"preserved_builds":preserved}
 
 def cpu_ticks():
     try:

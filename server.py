@@ -19,6 +19,7 @@ import workflow
 import runner
 import workspace
 import jobs
+import game
 from jobs import TaskStopped
 import sys
 
@@ -55,6 +56,7 @@ def init():
           output text not null, duration real not null, created real not null)""")
         workflow.init(c)
         workspace.init(c)
+        c.execute('''create table if not exists game_builds(id integer primary key, project_id integer not null, task_id integer not null, filename text not null, file_key text not null, size integer not null, engine_version text not null, created real not null)''')
         c.execute("update tasks set status='interrupted' where status in ('running','queued')")
 
 def rows(sql, args=()):
@@ -156,7 +158,7 @@ def project_repo(pid):
 def path_for(root, name):
     if not isinstance(name,str) or not name or "\x00" in name: raise ValueError("Invalid path")
     rel=pathlib.Path(name)
-    if rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts: raise ValueError("Path outside workspace or protected")
+    if rel.is_absolute() or ".." in rel.parts or any(runner.excluded(x) for x in rel.parts): raise ValueError("Path outside workspace or protected")
     target=root.joinpath(rel)
     # Reject symlinks, including symlinks pointing to other projects.
     for p in [target,*target.parents]:
@@ -181,12 +183,17 @@ def schema(name,desc,props,required):
 
 S={"type":"string"}
 TOOLS={
-    "read":schema("read_file","Read text file in project workspace",{"path":S},["path"]),
-    "list":schema("list_files","List project files relative to the project root",{},[]),
+    "read":schema("read_file","Read text file in project workspace (optional 1-based inclusive line range)",{"path":S,"start_line":{"type":"integer"},"end_line":{"type":"integer"}},["path"]),
+    "list":schema("list_files","List project files relative to project root, optionally within a relative directory",{"directory":S},[]),
     "write":schema("write_file","Write UTF-8 file in project workspace",{"path":S,"content":S},["path","content"]),
     "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
 }
 
+EDIT_TOOL=schema("edit_file","Replace exactly one matching text fragment in a project file. Requires managed checkout and write permission.",{"path":S,"old":S,"new":S},["path","old","new"])
+GODOT_TOOLS=[
+    schema("godot_check","Import the connected Godot 4 project and run its main scene headlessly. Returns engine errors and smoke verdict.",{},[]),
+    schema("godot_test","Import and run the actual connected project then execute an independent GDScript test extending SceneTree. Use quit(0) and print ROOTWASP_TESTS_PASSED: N only after N real assertions; quit(1) on failures.",{"tests":S},["tests"]),
+]
 EXEC_TOOLS=[
     schema("run_python","Execute inline Python in an isolated sandbox. Not a test verdict.",{"code":S},["code"]),
     schema("run_python_tests","Execute inline Python implementation as solution.py and independent unittest code importing solution. No repository needed.",{"code":S,"tests":S},["code","tests"]),
@@ -203,19 +210,32 @@ def execute_code(agent, tid, name, args, permissions, deadline):
     root=None
     if name=="run_tests" and "read" in permissions:
         root=project_repo(agent["project_id"])
-    timeout=30 if deadline is None else min(30,deadline-time.monotonic())
     check_stop(tid)
-    result=runner.execute(name,args,root,timeout,cancel=lambda: bool(one("select stop_requested from tasks where id=?",(tid,))["stop_requested"]))
+    cancel=lambda: bool(one("select stop_requested from tasks where id=?",(tid,))["stop_requested"])
+    if name in game.TOOLS:
+        if "read" not in permissions: raise ValueError("Godot tools require project read permission")
+        root=project_repo(agent["project_id"])
+        timeout=120 if deadline is None else min(120,deadline-time.monotonic())
+        result=game.execute(ROOT,root,name,args,timeout,cancel)
+    else:
+        timeout=30 if deadline is None else min(30,deadline-time.monotonic())
+        result=runner.execute(name,args,root,timeout,cancel=cancel)
     rid=execute("insert into execution_runs(task_id,agent_id,tool,status,exit_code,test_count,output,duration,created) values(?,?,?,?,?,?,?,?,?)",
                 (tid,agent["id"],name,result["status"],result["exit_code"],result["test_count"],result["output"],result["duration"],time.time()))
     log(tid,f"{agent['name']}: execution #{rid} {result['status']} ({result['duration']} sec)","execution",agent["id"],duration=result["duration"])
     artifact(tid,f"execution:{rid}",f"execution-{rid}.txt","execution",result["output"] or result["status"],agent["id"])
-    for field,filename in (("code","solution.py" if name=="run_python_tests" else "main.py"),("tests","test_solution.py")):
+    for field,filename in (("code","solution.py" if name=="run_python_tests" else "main.py"),("tests","test.gd" if name=="godot_test" else "test_solution.py")):
         content=args.get(field)
         if isinstance(content,str) and 0<len(content.encode())<=runner.MAX_SOURCE:
             artifact(tid,f"execution:{rid}:{field}",f"execution-{rid}-{filename}","source",content,agent["id"])
     check_stop(tid)
-    return json.dumps({"id":rid,**result},ensure_ascii=False)
+    response={"id":rid,**result}
+    if name in game.TOOLS:
+        clean=re.sub(r"\x1b\[[0-9;]*m","",result["output"])
+        lines=[line for line in clean.splitlines() if not re.match(r"^\[\s*(?:\d+%|DONE)\s*\]",line)]
+        clean="\n".join(lines)
+        response["output"]=clean if len(clean)<=6000 else clean[:3000]+"\n[... full log saved in task ...]\n"+clean[-3000:]
+    return json.dumps(response,ensure_ascii=False)
 
 def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None):
     """Retry incomplete model turns without redoing completed tool calls."""
@@ -289,9 +309,12 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     project=one("select * from projects where id=?",(agent["project_id"],))
     permissions=json.loads(agent["tools"])
     tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
+    if "write" in permissions: tools.append(EDIT_TOOL)
     if "execute" in permissions: tools+=EXEC_TOOLS
+    if "godot" in permissions and "read" in permissions: tools+=GODOT_TOOLS
     system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
     if "execute" in permissions: system+="\nUse execution tools for real Python validation. Sandbox has no network; repository tests are read-only. Report actual test count and output, never invent a pass."
+    if "godot" in permissions: system+="\nThis is a Godot 4 GDScript project. Use actual project files via list/read/write. Save .gd/.tscn files in the managed repository, never only in chat. godot_check imports and starts the actual project; godot_test runs independent GDScript assertions. Do not claim a visual playtest."
     history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid)) if history_enabled else []
     messages=[{"role":"system","content":system}]
     for item in reversed(history):
@@ -329,28 +352,43 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
                     log(tid,f"{agent['name']}: handoff to {child['name']}","handoff",source=agent["id"],target=child["id"])
                     answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget,meter=meter,deadline=deadline,history_enabled=history_enabled)
                     log(tid,f"{child['name']}: returned result to {agent['name']}","handoff",source=child["id"],target=agent["id"])
-                elif name in runner.TOOLS:
+                elif name in (*runner.TOOLS,*game.TOOLS):
                     answer=execute_code(agent,tid,name,args,permissions,deadline)
                 else:
                     root=project_repo(agent["project_id"])
                     if name=="list_files":
                         names=[]
-                        for base,dirs,files in os.walk(root,followlinks=False):
-                            dirs[:]=[d for d in dirs if d not in (".git",".godot","node_modules",".venv") and not pathlib.Path(base,d).is_symlink()]
+                        folder=path_for(root,args["directory"]) if args.get("directory") and args["directory"]!="." else root
+                        if not folder.is_dir():raise ValueError("Directory not found")
+                        for base,dirs,files in os.walk(folder,followlinks=False):
+                            dirs[:]=[d for d in dirs if not runner.excluded(d) and not pathlib.Path(base,d).is_symlink()]
                             for f in files:
                                 file=pathlib.Path(base,f)
-                                if not file.is_symlink(): names.append(str(file.relative_to(root)))
+                                if not runner.excluded(f) and not file.is_symlink(): names.append(str(file.relative_to(root)))
                                 if len(names)>=250: break
                             if len(names)>=250: break
                         answer="\n".join(names)
                     elif name=="read_file":
                         p=path_for(root,args["path"])
-                        with p.open("rb") as f: content=f.read(32001)
+                        if args.get("start_line") or args.get("end_line"):
+                            start=max(1,int(args.get("start_line",1)));end=int(args.get("end_line",start+199))
+                            if end<start or end-start>1000:raise ValueError("Choose a line range up to 1001 lines")
+                            if p.stat().st_size>2*1024**2:raise ValueError("File too large for line reader")
+                            content="".join(p.read_text(encoding="utf-8").splitlines(True)[start-1:end]).encode()
+                        else:
+                            with p.open("rb") as f: content=f.read(32001)
                         answer=content[:32000].decode("utf-8",errors="replace")+("\n[truncated]" if len(content)>32000 else "")
-                    elif name=="write_file":
+                    elif name in ("write_file","edit_file"):
                         # Only write to a Studio-owned clone, never arbitrary attached directories.
-                        if not root.is_relative_to((DATA/"repos").resolve()): raise ValueError("Writes allowed only in Studio-managed clones")
-                        p=path_for(root,args["path"]); content=args["content"]
+                        if root!=(DATA/"repos"/str(agent["project_id"])).resolve() or (DATA/"repos"/str(agent["project_id"])).is_symlink() or (DATA/"repos").is_symlink(): raise ValueError("Writes allowed only in this project’s Studio-managed clone")
+                        p=path_for(root,args["path"])
+                        if name=="edit_file":
+                            if p.stat().st_size>128*1024:raise ValueError("File too large for edit_file")
+                            content=p.read_text(encoding="utf-8");old=args["old"];new=args["new"]
+                            if not isinstance(old,str) or not old or not isinstance(new,str) or content.count(old)!=1:
+                                raise ValueError("Old text must match exactly once; read file and retry")
+                            content=content.replace(old,new,1)
+                        else:content=args["content"]
                         if not isinstance(content,str) or len(content)>64000: raise ValueError("File content too large")
                         p.parent.mkdir(parents=True,exist_ok=True)
                         p.write_text(content,encoding="utf-8")
@@ -386,6 +424,53 @@ def run_task(tid):
         log(tid,f"Task failed: {e}","task_end")
         execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'failed' end where id=?",(str(e),tid))
 
+def start_game_job(pid,kind):
+    if kind not in ("godot_check","godot_build","source_zip"): raise ValueError("Invalid game operation")
+    game.require_idle(sys.modules[__name__],pid)
+    game.game_root(project_repo(pid))
+    tid=execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",(pid,0,{"godot_check":"Godot: проверка запуска","godot_build":"Godot: сборка PCK","source_zip":"Godot: архив исходников"}[kind],time.time(),"game"))
+    POOL.submit(run_game_job,tid,kind)
+    return {"id":tid}
+
+def run_game_job(tid,kind):
+    with db() as c:
+        c.execute("begin immediate")
+        task=c.execute("select * from tasks where id=? and status='queued'",(tid,)).fetchone()
+        if not task:return
+        c.execute("update tasks set status='running' where id=?",(tid,))
+    pid=task["project_id"]; destination=None
+    try:
+        log(tid,"Game operation started: "+kind,"task_start")
+        check_stop(tid)
+        root=game.game_root(project_repo(pid))
+        if kind in ("godot_build","source_zip"):
+            directory=DATA/"builds"/str(pid);directory.mkdir(parents=True,exist_ok=True)
+            key=game.uuid.uuid4().hex+(".pck" if kind=="godot_build" else ".zip")
+            destination=directory/key
+        if kind=="source_zip":
+            game.source_zip(root,destination)
+            result={"status":"passed","exit_code":0,"test_count":0,"output":"Source ZIP created (not an engine verification)","duration":0,"engine_version":""}
+        else:
+            result=game.execute(ROOT,root,kind,{},120,lambda: bool(one("select stop_requested from tasks where id=?",(tid,))["stop_requested"]),destination)
+        execute("insert into execution_runs(task_id,agent_id,tool,status,exit_code,test_count,output,duration,created) values(?,?,?,?,?,?,?,?,?)",(tid,0,kind,result["status"],result["exit_code"],result["test_count"],result["output"],result["duration"],time.time()))
+        artifact(tid,"report","game-operation.txt","report",result["output"])
+        log(tid,"Game operation "+result["status"],"execution",duration=result["duration"])
+        check_stop(tid)
+        if result["status"]!="passed":raise ValueError(result["output"] or result["status"])
+        if destination:
+            if not destination.is_file():raise ValueError("Build file missing")
+            execute("insert into game_builds(project_id,task_id,filename,file_key,size,engine_version,created) values(?,?,?,?,?,?,?)",(pid,tid,"game.pck" if kind=="godot_build" else "godot-source.zip",key,destination.stat().st_size,result.get("engine_version",""),time.time()))
+            destination=None
+        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'done' end where id=?",(result["output"],tid))
+    except TaskStopped:
+        execute("update tasks set status='cancelled' where id=?",(tid,))
+    except Exception as e:
+        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'failed' end where id=?",(str(e),tid))
+        log(tid,str(e),"task_end")
+    finally:
+        if destination:destination.unlink(missing_ok=True)
+        log(tid,"Game operation finished","task_end")
+
 def clone_repo(pid,url):
     # Only public HTTPS GitHub repositories, no credentials or arbitrary hosts.
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?",url):
@@ -409,7 +494,7 @@ def agent_data(data):
     if context not in (4096,8192,16384,32768,65536): raise ValueError("Invalid context length")
     name=str(data.get("name","")).strip()
     if not name: raise ValueError("Agent name required")
-    tools=[x for x in data.get("tools",[]) if x in TOOLS or x=="execute"]
+    tools=[x for x in data.get("tools",[]) if x in TOOLS or x in ("execute","godot")]
     return (name[:100],str(data.get("role",""))[:300],model[:160],str(data.get("prompt",""))[:12000],json.dumps(tools),context)
 
 class Handler(BaseHTTPRequestHandler):
@@ -439,7 +524,8 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 if self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError("JSON required")
                 n=int(self.headers.get("Content-Length",0))
-                if n>MAX_BODY or n<1: raise ValueError("Invalid body size")
+                limit=12*1024**2 if re.fullmatch(r"/api/projects/\d+/game/upload",path) else (512*1024 if re.fullmatch(r"/api/projects/\d+/game/file",path) else MAX_BODY)
+                if n>limit or n<1: raise ValueError("Invalid body size")
                 data=json.loads(self.rfile.read(n))
             if path=="/api/update/status" and not post:
                 self.send_json(updater.read_status()); return
@@ -477,6 +563,34 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(workspace.trash(sys.modules[__name__],int(trash_match[1]),trash_match[2]=="trash")); return
             pid_match=re.match(r"/api/projects/(\d+)(?:/|$)",path)
             if pid_match: one("select id from projects where id=? and deleted=0",(int(pid_match[1]),))
+            gm=re.fullmatch(r"/api/projects/(\d+)/game(?:/(init|adopt|team|file|upload|checkpoint|restore|check|build|source))?",path)
+            if gm:
+                pid=int(gm[1]);action=gm[2];api=sys.modules[__name__]
+                if not post and not action:
+                    info=game.info(api,pid)
+                    info["builds"]=rows("select id,task_id,filename,size,engine_version,created from game_builds where project_id=? order by id desc",(pid,))
+                    self.send_json(info);return
+                if post:
+                    if action=="init":self.send_json(game.init_project(api,pid));return
+                    if action=="adopt":self.send_json(game.adopt(api,pid));return
+                    if action=="team":self.send_json(game.create_team(api,pid,data.get("model")));return
+                    if action=="file":
+                        self.send_json(game.save_file(api,pid,data) if "content" in data else game.read_file(api,pid,data["path"]));return
+                    if action=="upload":self.send_json(game.save_file(api,pid,data,True));return
+                    if action=="checkpoint":self.send_json(game.checkpoint(api,pid,data.get("message","")));return
+                    if action=="restore":self.send_json(game.restore_checkpoint(api,pid,data.get("revision")));return
+                    if action in ("check","build","source"):
+                        self.send_json(start_game_job(pid,{"check":"godot_check","build":"godot_build","source":"source_zip"}[action]),201);return
+            build=re.fullmatch(r"/api/projects/(\d+)/game/builds/(\d+)/download",path)
+            if build and not post:
+                pid,bid=map(int,build.groups())
+                obj=one("select * from game_builds where id=? and project_id=?",(bid,pid))
+                if not re.fullmatch(r"[a-f0-9]{32}\.(pck|zip)",obj["file_key"]):raise ValueError("Invalid build file")
+                p=DATA/"builds"/str(pid)/obj["file_key"]
+                if not p.is_file() or p.is_symlink():raise ValueError("Build file missing")
+                self.send_response(200);self.send_header("Content-Type","application/octet-stream");self.send_header("Content-Disposition",f'attachment; filename="{obj["filename"]}"');self.send_header("Content-Length",str(p.stat().st_size));self.send_header("X-Content-Type-Options","nosniff");self.end_headers()
+                with p.open("rb") as f:shutil.copyfileobj(f,self.wfile)
+                return
             wm=re.fullmatch(r"/api/projects/(\d+)/(workspace|artifacts|journal)",path)
             if wm and not post:
                 pid=int(wm[1]); api=sys.modules[__name__]

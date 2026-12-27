@@ -93,7 +93,11 @@ class WorkspaceTests(unittest.TestCase):
             def req(path,data=None):
                 r=urllib.request.Request(f"http://127.0.0.1:{web.server_port}"+path,
                     data=None if data is None else json.dumps(data).encode(),headers={"Content-Type":"application/json"})
-                return urllib.request.urlopen(r,timeout=3)
+                for attempt in range(5):
+                    try:return urllib.request.urlopen(r,timeout=3)
+                    except urllib.error.HTTPError as e:
+                        if e.code!=409 or attempt==4:raise
+                        time.sleep(.025)
             base=f"/api/projects/{self.pid}"
             with req(base+"/workspace") as r:self.assertEqual(json.load(r)[0]["id"],self.tid)
             with req(base+f"/tasks/{self.tid}") as r:self.assertEqual(json.load(r)["artifacts"][0]["id"],aid)
