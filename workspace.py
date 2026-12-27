@@ -188,8 +188,11 @@ def trash(api,pid,deleted):
         c.execute("update projects set deleted=? where id=?",(int(deleted),pid))
     return {"id":pid}
 
-def purge(api,pid,confirmation,delete_repo=False):
-    """Delete records and optionally the RootWasp-owned checkout, never an external original."""
+def purge(api,pid,confirmation,delete_repo=False,cleanup=None):
+    """Delete records, optional owned checkout and explicitly selected unused components."""
+    import managed_cleanup
+    import components
+    if components.busy(api,pid):raise ValueError("Wait until component installation finishes")
     with api.db() as c:
         c.execute("begin immediate")
         project=c.execute("select name,deleted,repo from projects where id=?",(pid,)).fetchone()
@@ -197,6 +200,7 @@ def purge(api,pid,confirmation,delete_repo=False):
             raise ValueError("Move the project to trash and confirm its exact name")
         if c.execute("select id from tasks where project_id=? and status in (%s)"%(",".join("?"*len(ACTIVE))),(pid,*ACTIVE)).fetchone():
             raise ValueError("Active tasks must be stopped before deletion")
+        requested=managed_cleanup.validate(api,pid,cleanup,c)
         for table in ("artifacts","workspace_events","resource_samples","execution_runs","team_runs","task_attachments"):
             c.execute(f"delete from {table} where task_id in (select id from tasks where project_id=?)",(pid,))
         # Keep IDs reserved so a previously queued worker can never pick up a new task with the same ID.
@@ -214,9 +218,8 @@ def purge(api,pid,confirmation,delete_repo=False):
             parent=repositories.parent(api,pid)
             if parent.exists() and not any(parent.iterdir()):parent.rmdir()
         except OSError:pass
-    import components
-    private=components.directory(api,pid)
-    if private.is_dir() and not components.busy(api,pid):shutil.rmtree(private,ignore_errors=True)
+    private_result=managed_cleanup.remove_private(api,pid)
+    cleanup_results=([private_result] if private_result else [])+managed_cleanup.remove_selected(api,pid,requested)
     result_copies=api.DATA/"results"/str(pid)
     if result_copies.is_dir() and not result_copies.is_symlink() and not result_copies.parent.is_symlink():shutil.rmtree(result_copies,ignore_errors=True)
     builds=api.DATA/"builds"/str(pid)
@@ -225,7 +228,7 @@ def purge(api,pid,confirmation,delete_repo=False):
         if builds.is_dir() and not builds.is_symlink() and not builds.parent.is_symlink():shutil.rmtree(builds)
         elif builds.exists() or builds.is_symlink():preserved=str(builds)
     except OSError:preserved=str(builds)
-    return {"id":pid,"preserved_repo":preserved_repo,"preserved_builds":preserved}
+    return {"id":pid,"preserved_repo":preserved_repo,"preserved_builds":preserved,"cleanup":cleanup_results}
 
 def cpu_ticks():
     try:

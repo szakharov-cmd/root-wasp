@@ -97,7 +97,7 @@ function render(){
   side();const p=current();
   $('#crumb').textContent=state.tab==='system'?'Система и модели':state.tab==='trash'?'Корзина':p?p.name+' / '+(tabsFor(p).find(t=>t[0]===state.tab)?.[1]||'Обзор'):'RootWasp';
   if(state.tab==='system'){renderSystem();return}
-  if(state.tab==='trash'){$('#content').innerHTML='<div class="topline"><div><h1>Корзина</h1><p class="muted">Удалённые проекты, которые можно восстановить.</p></div></div>'+(state.trash.length?'<div class="listbox">'+state.trash.map(p=>'<div class="list-row"><div><strong>'+E(p.name)+'</strong><div class="hint">'+E(p.description)+'</div></div><div class="meta">'+(p.repo?archiveLink(p.id):'')+'<button class="secondary" data-restore="'+p.id+'">Восстановить</button><button class="danger" data-purge="'+p.id+'">Удалить навсегда</button></div></div>').join('')+'</div>':'<div class="empty">Корзина пуста.</div>');return}
+  if(state.tab==='trash'){$('#content').innerHTML='<div class="topline"><div><h1>Корзина</h1><p class="muted">Удалённые проекты, которые можно восстановить.</p></div></div>'+renderPurgeSummary()+(state.trash.length?'<div class="listbox">'+state.trash.map(p=>'<div class="list-row"><div><strong>'+E(p.name)+'</strong><div class="hint">'+E(p.description)+'</div></div><div class="meta">'+(p.repo?archiveLink(p.id):'')+'<button class="secondary" data-restore="'+p.id+'">Восстановить</button><button class="danger" data-purge="'+p.id+'">Удалить навсегда</button></div></div>').join('')+'</div>':'<div class="empty">Корзина пуста.</div>');return}
   if(!p){$('#content').innerHTML='<div class="welcome"><h1>Ваше рабочее пространство</h1><p>Создайте первый проект и соберите команду.</p>'+actions('project','+ Новый проект','primary')+'</div>';return}
   const focused=state.detail&&state.selected&&['chat','tasks'].includes(state.tab);
   let body=focused?'':'<div class="project-title"><div><div class="eyebrow">'+E(profileLabels[p.environment?.profile]||'Проект')+'</div><h1>'+E(p.name)+'</h1>'+(p.description?'<p class="muted">'+E(p.description)+'</p>':'')+'</div><div class="meta">'+actions('edit-project','Настроить проект')+actions('trash-project','В корзину')+'</div></div>';
@@ -573,6 +573,42 @@ async function pollUpdate(){
     }
   }catch(e){if(!wasPending)return;/* a brief service restart is expected */}
 }
+function renderPurgeSummary(){
+  const result=state.purgeSummary;if(!result)return '';
+  return '<section class="panel stacked"><div class="row"><div><h3>Проект удалён: '+E(result.name)+'</h3><span class="hint">Результаты очистки</span></div><button class="secondary" data-dismiss-purge>Закрыть</button></div>'+
+    (result.done.length?result.done.map(x=>'<div class="list-row">'+E(x.label)+'<span class="tag good">Удалено · '+E(cleanupSize(x.bytes))+'</span></div>').join(''):'')+
+    (result.saved.length?'<p class="notice">'+result.saved.map(x=>E(x)).join('<br>')+'</p>':'')+'</section>';
+}
+function cleanupSize(n){if(n==null)return 'размер неизвестен';if(n>=1024**3)return (n/1024**3).toFixed(2)+' ГиБ';if(n>=1024**2)return (n/1024**2).toFixed(1)+' МиБ';if(n>=1024)return Math.ceil(n/1024)+' КиБ';return n+' Б'}
+function cleanupFields(plan){
+  const reason={used_by_projects:'Используется в других проектах',component_busy:'Компонент занят установкой или запуском',tasks_running:'Есть задачи в очереди или в работе',unsafe_path:'Путь небезопасен или недоступен для проверки'};
+  const shared=plan.shared||[];
+  let out='<label>Очистка компонентов</label>';
+  if(plan.private)out+='<div class="cleanup-item"><strong>Приватные компоненты проекта</strong><small>'+E(cleanupSize(plan.private.bytes))+' · '+(plan.private.safe?'будут удалены автоматически':'небезопасный путь, будет сохранён')+'</small></div>';
+  if(!shared.length)out+='<p class="hint">Нет подходящих общих установленных компонентов для очистки.</p>';
+  for(const x of shared){
+    const users=(x.used_by||[]).map(p=>p.name+(p.trash?' (в корзине)':'')).join(', ');
+    out+='<div class="cleanup-item"><label class="check"><input type="checkbox" name="cleanup" value="'+E(x.id)+'" '+(x.eligible?'checked':'disabled')+'><span>'+E(x.label)+' · '+E(cleanupSize(x.bytes))+'</span></label>'+(!x.eligible?'<small>'+E(reason[x.reason]||'Будет сохранён')+(users?': '+E(users):'')+'</small>':'<small>Не используется другими проектами</small>')+'</div>';
+  }
+  out+='<div class="row"><strong>Общие компоненты к удалению</strong><strong id="cleanup-total">'+E(cleanupSize(shared.filter(x=>x.eligible&&x.bytes!=null).reduce((a,x)=>a+x.bytes,0)))+'</strong></div><p class="hint">Размер — сумма размеров файлов, фактически освобождённое место может отличаться. Системные компоненты, Ollama и внешние установки не удаляются.</p>';
+  return out;
+}
+async function purgeProject(p){
+  const plan=await api('/api/projects/'+p.id+'/purge');
+  openModal('Удалить проект навсегда','<p class="notice">Задачи, агенты, артефакты и управляемый репозиторий будут удалены без возможности восстановления. Внешний оригинал не удаляется. Скачайте архив перед удалением.</p>'+
+    (p.repo?archiveLink(p.id):'')+cleanupFields(plan)+'<label>Введите точное название '+E(p.name)+'</label><input name="confirmation" required>',async d=>{
+      const r=await api('/api/projects/'+p.id+'/purge',{confirmation:d.confirmation,delete_repo:true,cleanup:d.cleanup});
+      const saved=(r.cleanup||[]).filter(x=>x.status!=='removed').map(x=>x.label+': '+x.error);
+      if(r.preserved_repo)saved.push('Репозиторий сохранён: '+r.preserved_repo);
+      if(r.preserved_builds)saved.push('Сборки сохранены: '+r.preserved_builds);
+      const done=(r.cleanup||[]).filter(x=>x.status==='removed');
+      state.purgeSummary={name:p.name,done,saved};
+      toast(saved.length?'Проект удалён. Сохранено: '+saved.join('; '):'Проект удалён'+(done.length?' · очищено '+cleanupSize(done.reduce((a,x)=>a+(x.bytes||0),0)):''));
+    },'Удалить навсегда');
+  const map=new Map((plan.shared||[]).map(x=>[x.id,x.bytes||0]));
+  const total=()=>{$('#cleanup-total').textContent=cleanupSize([...$('#modal-form').querySelectorAll('input[name="cleanup"]:checked')].reduce((a,x)=>a+(map.get(x.value)||0),0))};
+  $('#modal-fields').querySelectorAll('input[name="cleanup"]').forEach(x=>x.addEventListener('change',total));
+}
 function openModal(title,fields,action,submit='Сохранить'){modalAction=action;$('#modal-title').textContent=title;$('#modal-fields').innerHTML=fields;$('#modal-error').textContent='';$('#modal-submit').textContent=submit;$('#modal-submit').disabled=false;$('#modal').showModal()}
 function field(label,name,placeholder='',value=''){return '<label>'+E(label)+'</label><input name="'+name+'" value="'+E(value)+'" placeholder="'+E(placeholder)+'" required>'}
 function area(label,name,placeholder=''){return '<label>'+E(label)+'</label><textarea name="'+name+'" placeholder="'+E(placeholder)+'"></textarea>'}
@@ -586,7 +622,7 @@ function agentModal(id){if(!current())return;const a=state.agents.find(x=>x.id==
 function taskModal(id){if(!state.agents.length){toast('Сначала создайте агента');return}openModal('Новое поручение','<label>Агент</label><select name="agent_id">'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===id?'selected':'')+'>'+E(a.name)+'</option>').join('')+'</select>'+area('Задача','prompt','Опишите цель и критерии готовности.')+refFields()+outputModeField(),async d=>{const r=await api('/api/projects/'+state.id+'/tasks',{agent_id:d.agent_id,prompt:d.prompt,attachments:await encodeReferences(d.references),output_mode:d.files_required==='on'?'files':'auto'});state.selected=r.id;state.detailTab='overview';state.tab='tasks';state.archive=false},'Запустить')}
 function repoModal(local){openModal(local?'Подключить локальный Git':'Подключить GitHub',local?field('Путь к локальной копии','path','/home/user/projects/game'):'<p class="hint">Публичный HTTPS-репозиторий. Приватный можно подключить из локальной копии.</p>'+field('URL репозитория','url','https://github.com/owner/repo'),async d=>{await api('/api/projects/'+state.id+'/repo',{...d,mode:local?'local':'github'});state.tab='environment'},'Подключить')}
 function pullModal(){openModal('Загрузить локальную модель',field('Тег Ollama','model','qwen3.5:9b-q4_K_M')+'<p class="hint">Загрузка требует интернет-доступа. После загрузки инференс локальный. Операция может занять несколько минут.</p>', d=>api('/api/pull',d),'Загрузить')}
-$('#modal-form').addEventListener('submit',async e=>{e.preventDefault();if(busy)return;busy=true;$('#modal-submit').disabled=true;$('#modal-error').textContent='';const f=new FormData(e.target), d=Object.fromEntries(f);d.tools=f.getAll('tool');d.capabilities=f.getAll('capability');d.references=f.getAll('references');try{await modalAction(d);$('#modal').close();await refresh()}catch(e){$('#modal-error').textContent=e.message}finally{busy=false;$('#modal-submit').disabled=false}});
+$('#modal-form').addEventListener('submit',async e=>{e.preventDefault();if(busy)return;busy=true;$('#modal-submit').disabled=true;$('#modal-error').textContent='';const f=new FormData(e.target), d=Object.fromEntries(f);d.tools=f.getAll('tool');d.capabilities=f.getAll('capability');d.references=f.getAll('references');d.cleanup=f.getAll('cleanup');try{await modalAction(d);$('#modal').close();await refresh()}catch(e){$('#modal-error').textContent=e.message}finally{busy=false;$('#modal-submit').disabled=false}});
 $('#close-modal').onclick=$('#cancel-modal').onclick=()=>{if(!busy)$('#modal').close()};$('#modal').addEventListener('cancel',e=>{if(busy)e.preventDefault()});
 $('#check-updates').onclick=checkUpdates;$('#new-project').onclick=projectModal;$('#settings').onclick=()=>{state.tab='system';render()};$('#refresh').onclick=()=>refresh().catch(e=>toast(e.message));
 async function selectTab(tab){
@@ -623,7 +659,8 @@ document.addEventListener('click',async e=>{
   if(b.dataset.archiveView){state.archive=b.dataset.archiveView==='1';state.selected=null;state.detail=null;render();return}
   if(b.dataset.archive||b.dataset.unarchive){const id=Number(b.dataset.archive||b.dataset.unarchive);await api('/api/projects/'+state.id+'/tasks/'+id+'/'+(b.dataset.archive?'archive':'unarchive'),{});if(state.selected===id){state.selected=null;state.detail=null}await loadProject(state.id);render();return}
   if(b.dataset.stopTask){if(confirm('Остановить текущий вызов модели или исполнение кода? Уже сохранённые результаты останутся.')){await api('/api/projects/'+state.id+'/tasks/'+b.dataset.stopTask+'/stop',{});await loadProject(state.id);render()}return}
-  if(b.dataset.purge){const p=state.trash.find(x=>x.id===Number(b.dataset.purge));if(!p)return;openModal('Удалить проект навсегда','<p class="notice">Задачи, агенты, артефакты и управляемый репозиторий будут удалены без возможности восстановления. Внешний оригинал не удаляется. Скачайте архив перед удалением.</p>'+ (p.repo?archiveLink(p.id):'') +'<label>Введите точное название '+E(p.name)+'</label><input name="confirmation" required>',async d=>{const r=await api('/api/projects/'+p.id+'/purge',{...d,delete_repo:true});if(r.preserved_repo)toast('Репозиторий сохранён: '+r.preserved_repo)},'Удалить навсегда');return}
+  if(b.hasAttribute('data-dismiss-purge')){state.purgeSummary=null;render();return}
+  if(b.dataset.purge){const p=state.trash.find(x=>x.id===Number(b.dataset.purge));if(p)await purgeProject(p);return}
   if(b.dataset.restore){await api('/api/projects/'+b.dataset.restore+'/restore',{});await refresh();return}
   if(b.dataset.gameFile){await gameFile(b.dataset.gameFile);return}
   if(b.dataset.renameTask){renameTask(Number(b.dataset.renameTask));return}

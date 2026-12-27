@@ -28,6 +28,7 @@ import attachments
 import deliverables
 import comfy_adapter
 import comfy_runtime
+import managed_cleanup
 import team_presets
 import adapter_registry as registry
 import tempfile
@@ -700,10 +701,12 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/trash" and not post:
                 self.send_json(rows("select * from projects where deleted=1 order by id")); return
             trash_match=re.fullmatch(r"/api/projects/(\d+)/(trash|restore|purge)",path)
+            if not post and trash_match and trash_match[2]=="purge":
+                self.send_json(managed_cleanup.plan(sys.modules[__name__],int(trash_match[1])));return
             if post and trash_match:
                 if components.busy(sys.modules[__name__],int(trash_match[1])):raise ValueError("Wait until component installation finishes")
                 if trash_match[2]=="purge":
-                    self.send_json(workspace.purge(sys.modules[__name__],int(trash_match[1]),data.get("confirmation"),data.get("delete_repo") is True)); return
+                    self.send_json(workspace.purge(sys.modules[__name__],int(trash_match[1]),data.get("confirmation"),data.get("delete_repo") is True,data.get("cleanup"))); return
                 self.send_json(workspace.trash(sys.modules[__name__],int(trash_match[1]),trash_match[2]=="trash")); return
             archive_match=re.fullmatch(r"/api/projects/(\d+)/repository/archive",path)
             if archive_match and not post:

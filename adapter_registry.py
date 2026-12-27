@@ -16,6 +16,16 @@ class Tool:
             "parameters":{"type":"object","properties":self.properties,"required":list(self.required)}}}
 
 @dataclass(frozen=True)
+class ManagedResource:
+    # Only trusted built-in adapters supply paths and reference predicates.
+    id: str
+    label: str
+    paths: Callable
+    referenced: Callable
+    prepare_remove: Callable | None = None
+    busy: Callable | None = None
+
+@dataclass(frozen=True)
 class Adapter:
     id: str
     label: str
@@ -30,6 +40,7 @@ class Adapter:
     instructions: str = ""
     setup_modes: tuple = ()
     task_aware: bool = False
+    cleanup: tuple = ()
     # Adapters share one uniform execution result (status, exit_code, test_count,
     # output, duration), plus optional file metadata. No arbitrary shell adapter.
 
@@ -39,6 +50,8 @@ TOOLS={}
 def register(adapter):
     if adapter.id in REGISTRY or any(t.name in TOOLS for t in adapter.tools):
         raise ValueError("Duplicate adapter or tool name")
+    known={r.id for a in REGISTRY.values() for r in a.cleanup}
+    if len({r.id for r in adapter.cleanup})!=len(adapter.cleanup) or any(r.id in known for r in adapter.cleanup):raise ValueError("Duplicate managed resource ID")
     REGISTRY[adapter.id]=adapter
     for tool in adapter.tools:TOOLS[tool.name]=(adapter,tool)
     return adapter
