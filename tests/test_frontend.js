@@ -57,7 +57,7 @@ assert.match(node('#content').innerHTML,/flow-edge-live/);
 assert.match(node('#content').innerHTML,/flow-active/);
 vm.runInContext("state.projects[0].environment={profile:'design',capabilities:['design']};state.tab='environment';state.envInfo={integrations:[{id:'inkscape',label:'Inkscape',description:'Vector export',permission:'inkscape',capability:'design',enabled:true,setup_modes:['global'],status:{installed:true,sandbox:true},tools:[{name:'inkscape_export',manual:true,description:'Export'}]},{id:'godot',label:'Godot',description:'Engine',permission:'godot',capability:'godot',enabled:false,tools:[]}],adapters:{design:{editors:[]}}};render()",context);
 assert.match(node('#content').innerHTML,/data-run-adapter="inkscape"/);
-assert.match(node('#content').innerHTML,/data-enable-adapter="godot"/);
+assert.doesNotMatch(node('#content').innerHTML,/data-enable-adapter="godot"/);
 assert.match(node('#content').innerHTML,/data-disable-adapter="inkscape"/);
 vm.runInContext("state.tab='tasks';state.detailTab='overview';state.detail={...state.tasks[0],attachments:[{id:12,name:'reference.png',width:160,height:80}],outputs:[{path:'deliverables/result.png',format:'png',width:320,height:160}]};render()",context);
 assert.match(node('#content').innerHTML,/tasks\/1\/attachments\/12/);

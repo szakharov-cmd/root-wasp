@@ -7,6 +7,7 @@ import adapter_registry as registry
 import attachments
 import workspace
 import deliverables
+import comfy_adapter
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
@@ -146,7 +147,7 @@ def control(api,pid,tid,action,data=None):
         enqueue=False
         if action in ("approve","resume","extend"):
             env=project_env.get(api,pid,c)
-            if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
+            if "environment" in state and project_env.normalize(state["environment"])!=env:raise ValueError("Project environment changed; create a new task")
             if task["mode"]=="workflow":project_env.validate_gates(env,state["config"])
         if action=="approve" and status=="waiting_approval":
             state["approved"]=True
@@ -317,7 +318,7 @@ def run(api,tid):
             m["input_tokens"]+=int(event.get("prompt_eval_count") or 0)
             m["seconds"]+=float(event.get("seconds") or 0)
         save()
-    def model_json(agent,prompt,token_limit=2048):
+    def model_json(agent,prompt,token_limit=2048,images=None):
         boundary()
         # Explicit JSON mode, no delegation or writes during planning/review.
         installed={x["name"] for x in api.models()["models"]}
@@ -325,6 +326,7 @@ def run(api,tid):
         a=limited_agent(agent,())
         messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."},
                   {"role":"user","content":prompt}]
+        if images:messages[-1]["images"]=images
         msg=api.chat_step(a,messages,[],tid,budget,output_format="json",meter=meter,deadline=deadline,token_limit=token_limit)
         return (msg.get("content") or "").strip()
     def text_agent(agent,prompt,allow,history=False):
@@ -344,7 +346,7 @@ def run(api,tid):
         api.log(tid,"Workflow started","task_start",leader["id"])
         boundary()
         env=project_env.get(api,task["project_id"])
-        if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
+        if "environment" in state and project_env.normalize(state["environment"])!=env:raise ValueError("Project environment changed; create a new task")
         if task["mode"]=="workflow":project_env.validate_gates(env,cfg)
         if task["mode"]=="discussion":
             result=text_agent(leader,task["prompt"]+workspace.context_prompt(task)+"\nStart your final answer with a line TITLE: a concise semantic title in the user's language, then the actual answer.",("read","list","research"),history=True)
@@ -489,6 +491,23 @@ def run(api,tid):
                         current["adapter_review"]=text_agent(reviewer,qa_base+"\nExecutor report: "+current["work"][:5000]+"\nInspect actual relevant project files with read-only adapter tools where applicable. Use recorded evidence. Do not invent visual assessment or modify files.",("read","list",*review_perms))
                         save()
                     if current.get("adapter_review"):qa_base+="\nIndependent technical inspection: "+current["adapter_review"][:4000]
+                if current.get("review") is None and "comfyui" in env["capabilities"] and step is state["steps"][-1]:
+                    visuals=comfy_adapter.visual_outputs(api,task["project_id"],tid)
+                    if visuals:
+                        if not attachments.vision(api,reviewer["model"]):
+                            current["review"]={"verdict":"FAIL","code":"user_action","feedback":"Raster output exists, but the configured QA model has no confirmed vision capability. Select a local vision QA model and restart or create a follow-up; inspect the saved image yourself in the meantime."}
+                        else:
+                            if "visual_review" not in current:
+                                names=", ".join(x[0] for x in visuals)
+                                api.log(tid,"Visual QA: actual output pixels supplied: "+names,"reference",reviewer["id"])
+                                raw=model_json(reviewer,qa_base+"\nThe first attached images are ACTUAL OUTPUTS in order: "+names+". Additional images, if present, are user references, not outputs. Independently assess artwork composition, legibility, quality, adherence to the brief and obvious defects. Do not approve mere geometric validity or a textual description. Return JSON verdict PASS or FAIL and concrete visual feedback. Assess only images supplied.",token_limit=1024,images=[x[1] for x in visuals])
+                                try:current["visual_review"]=review_validate(raw)
+                                except (ValueError,TypeError,KeyError) as e:current["visual_review"]={"verdict":"FAIL","feedback":"Invalid visual QA response: "+str(e)}
+                                current["visual_review"]["images"]=[x[0] for x in visuals]
+                                save()
+                            v=current["visual_review"]
+                            if v["verdict"]!="PASS":current["review"]={**v,"feedback":"Visual QA: "+v["feedback"]}
+                            else:qa_base+="\nRecorded visual QA of "+", ".join(v["images"])+": "+v["feedback"][:2500]
                 if current.get("review") is None:
                     # Reserve room for reviewer instructions, response and JSON overhead.
                     # This is intentionally a conservative character estimate, not an

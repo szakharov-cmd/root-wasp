@@ -232,3 +232,5 @@ dialog::backdrop{background:#20261d40;backdrop-filter:blur(2px)}
 .preview-content{max-height:65vh;overflow:auto;padding:14px 0}
 .work-result{padding:12px}.qa-result .markdown{font-size:13px;margin-top:8px}
 @media(max-width:680px){.output-row{gap:7px}.output-icon{width:33px;height:34px}.task-outputs{padding:10px}.output-row .download{font-size:11px;padding:6px 8px}}
+.output-thumb{display:block;width:68px;height:68px;flex:none;border-radius:6px;overflow:hidden;border:1px solid var(--line);background:var(--bg)}
+.output-thumb img{width:100%;height:100%;object-fit:contain;display:block}

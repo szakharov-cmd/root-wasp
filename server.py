@@ -26,6 +26,7 @@ import components
 import research
 import attachments
 import deliverables
+import comfy_adapter
 import adapter_registry as registry
 import tempfile
 from jobs import TaskStopped
@@ -500,21 +501,39 @@ def run_adapter_job(tid,name,args):
         log(tid,str(e),"task_end")
     finally:log(tid,"Adapter operation finished","task_end")
 
-def create_design_team(pid,model):
+def create_design_team(pid,model,qa_model=None,upgrade=False):
     api=sys.modules[__name__]
-    game.require_idle(api,pid)
-    if rows("select id from agents where project_id=?",(pid,)):raise ValueError("Project already has agents")
-    game.managed(api,pid)
-    if model not in {m["name"] for m in models()["models"]}:raise ValueError("Select an installed local model")
+    game.require_idle(api,pid);game.managed(api,pid)
+    env=project_env.get(api,pid)
+    if "design" not in env["capabilities"] or "comfyui" not in env["capabilities"]:raise ValueError("Select the Design / visual assets template first")
+    installed={m["name"] for m in models()["models"]}
+    qa_model=qa_model or model
+    if model not in installed or qa_model not in installed:raise ValueError("Select installed local models")
+    visual=attachments.vision(api,qa_model)
     roles=[
-        ("Art Director","Design lead","Clarify brief and plan original vector deliverables. Keep technical acceptance criteria explicit.",["read","list"]),
-        ("Designer","Vector designer","Create original editable SVG in project files, using references if vision is available. Export actual requested PNG/PDF/EPS via Inkscape, return paths and settings.",["read","list","write","inkscape"]),
-        ("QA","Independent design reviewer","Inspect actual SVG geometry and export evidence. Verify against brief and report limitations. No invented visual validation.",["read","list","inkscape"]),
+        ("Art Director","Design lead","Plan the visual direction and acceptance criteria. For illustration, game assets and photorealistic design assign the Image Artist; for truly editable vectors assign Vector Designer. Do not substitute primitive SVG for artwork or flatten a task requiring editable vectors. Plan exact output names.",["read","list"]),
+        ("Image Artist","Generative visual artist","Use comfyui_generate for actual raster art. Develop detailed English prompts, composition, palette, lighting and materials. Use references or prior output for img2img revisions; report actual paths and seed.",["read","list","write","comfyui"]),
+        ("Vector Designer","Editable graphics and export","Create original structured editable SVG, typography/layout and true vector deliverables. Use Inkscape for technical inspection/export; do not claim a raster is vector artwork.",["read","list","write","inkscape"]),
+        ("Visual QA","Independent visual and technical reviewer","Assess actual supplied image pixels for brief, composition, legibility, visual coherence, unwanted artifacts and reference fidelity. Review technical SVG evidence separately. Never claim to see images not supplied. Return specific actionable feedback.",["read","list","inkscape"]),
     ]
+    existing=rows("select * from agents where project_id=?",(pid,))
+    if existing:
+        if not upgrade:raise ValueError("Project already has agents; use Add Image Artist")
+        cfg=workflow.team(api,pid)
+        if not cfg or not cfg["reviewer_id"]:raise ValueError("Configure a leader and QA before adding the specialist")
+        with db() as c:
+            c.execute("begin immediate")
+            artist=next((x for x in existing if "comfyui" in json.loads(x["tools"])),None)
+            if artist:aid=artist["id"]
+            else:
+                r=roles[1]
+                aid=c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]))).lastrowid
+            c.execute("update agents set model=? where project_id=? and id=?",(qa_model,pid,cfg["reviewer_id"]))
+        return {"agents":[aid],"vision_qa":visual,"upgraded":True}
     with db() as c:
-        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]))).lastrowid for r in roles]
-        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?)",(pid,ids[0],ids[2],3,48,40,1))
-    return {"agents":ids}
+        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],qa_model if i==3 else model,r[2],json.dumps(r[3]))).lastrowid for i,r in enumerate(roles)]
+        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?)",(pid,ids[0],ids[3],3,48,60,1))
+    return {"agents":ids,"vision_qa":visual}
 
 def start_game_job(pid,kind):
     if kind not in ("godot_check","godot_build","source_zip"): raise ValueError("Invalid game operation")
@@ -710,8 +729,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not post and not action:self.send_json(adapter.status(api,pid));return
                 if post and action=="run":
                     self.send_json(start_adapter_job(pid,aid,data.get("tool"),data.get("args",{})),201);return
-                if post and action=="team" and aid=="inkscape":
-                    self.send_json(create_design_team(pid,data.get("model")));return
+                if post and action=="team" and aid in ("inkscape","comfyui"):
+                    self.send_json(create_design_team(pid,data.get("model"),data.get("qa_model"),data.get("upgrade") is True));return
                 if post and not action:
                     if not adapter.configure:raise ValueError("Adapter is configured by the system")
                     self.send_json(adapter.configure(api,pid,data));return
@@ -778,6 +797,15 @@ class Handler(BaseHTTPRequestHandler):
             if wm and not post:
                 pid=int(wm[1]); api=sys.modules[__name__]
                 self.send_json({"workspace":workspace.list_tasks,"artifacts":workspace.artifacts,"journal":workspace.journal}[wm[2]](api,pid)); return
+            preview=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)/image-preview",path)
+            if preview and not post:
+                pid,tid=map(int,preview.groups());api=sys.modules[__name__]
+                name=parse_qs(urlparse(self.path).query).get("path",[""])[0]
+                allowed=any(f.get("path")==name and f["kind"]=="export" and f["verified"] for f in deliverables.collect(api,pid,tid))
+                p=deliverables.project_path(api,pid,name) if allowed else None
+                if not p or p.stat().st_size>comfy_adapter.MAX_IMAGE:raise ValueError("Image preview unavailable")
+                raw=p.read_bytes();mime,_,_=attachments.dimensions(raw)
+                self.send_response(200);self.send_header("Content-Type",mime);self.send_header("Content-Length",str(len(raw)));self.send_header("X-Content-Type-Options","nosniff");self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw);return
             att=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)/attachments/(\d+)",path)
             if att and not post:
                 pid,tid,aid=map(int,att.groups());obj=attachments.get(sys.modules[__name__],pid,tid,aid)

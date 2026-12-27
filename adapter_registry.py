@@ -29,6 +29,7 @@ class Adapter:
     configure: Callable | None = None
     instructions: str = ""
     setup_modes: tuple = ()
+    task_aware: bool = False
     # Adapters share one uniform execution result (status, exit_code, test_count,
     # output, duration), plus optional file metadata. No arbitrary shell adapter.
 
@@ -81,4 +82,4 @@ def run(api,pid,tid,name,args,permissions,deadline,manual=False):
         raise ValueError("Invalid adapter tool arguments")
     api.check_stop(tid)
     cancel=lambda:bool(api.one("select stop_requested from tasks where id=?",(tid,))["stop_requested"])
-    return a.execute(api,pid,name,args,permissions,deadline,cancel)
+    return a.execute(api,pid,name,args,permissions,deadline,cancel,**({"tid":tid} if a.task_aware else {}))

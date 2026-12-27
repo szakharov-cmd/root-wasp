@@ -1,5 +1,6 @@
 """Task-scoped actual outputs, not model claims or incidental QA reports."""
 import json
+import hashlib
 import pathlib
 import re
 import stat
@@ -78,7 +79,7 @@ def collect(api,pid,tid):
                 name=str(pathlib.PurePosixPath(f["path"]));key=("project",name)
                 if key in found:continue
                 p=project_path(api,pid,name)
-                try:valid=bool(p and p.stat().st_size==f.get("size"))
+                try:valid=bool(p and p.stat().st_size==f.get("size") and (not f.get("sha256") or hashlib.sha256(p.read_bytes()).hexdigest()==f["sha256"]))
                 except OSError:valid=False
                 found[key]={"name":name,"kind":"export","path":name,"size":f.get("size",0),"available":valid,"verified":valid,"width":f.get("width"),"height":f.get("height")}
         else:
