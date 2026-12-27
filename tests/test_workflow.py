@@ -163,6 +163,85 @@ class WorkflowTests(unittest.TestCase):
         finally:
             httpd.shutdown();httpd.server_close();thread.join(timeout=5)
 
+    def test_extend_failed_step_keeps_passed_dependencies(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
+        tid=self.create()
+        with self.fake_model([self.plan(2),"first done",'{"verdict":"PASS","feedback":"ok"}',"second draft",'{"verdict":"FAIL","feedback":"missing case"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        workflow.control(server,self.pid,tid,"extend",{"rounds":1,"calls":12,"minutes":10,"note":"human clarification"})
+        with self.fake_model(["second fixed",'{"verdict":"PASS","feedback":"ok now"}']):
+            workflow.run(server,tid)
+        result=self.state(tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertEqual(len(result["steps"][0]["attempts"]),1)
+        self.assertEqual(len(result["steps"][1]["attempts"]),2)
+        self.assertEqual(result["calls"],7)
+        self.assertIn("human clarification",json.dumps(self.requests[-2]))
+        self.assertIn("missing case",json.dumps(self.requests[-2]))
+
+    def test_long_artifact_reviewed_in_parts_and_global_review(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
+        tid=self.create()
+        work=("A"*11000+"\n"+"B"*11000+"\n"+"C"*11000)
+        good='{"verdict":"PASS","feedback":"evidence checked"}'
+        with self.fake_model([self.plan(),work,good,good,good,good]):
+            workflow.run(server,tid)
+        result=self.state(tid)["steps"][0]["attempts"][0]
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"][:300])
+        self.assertEqual(result["work"],work)
+        self.assertEqual(result["review_total"],3)
+        self.assertEqual(len(result["review_parts"]),3)
+        self.assertEqual(result["review"]["verdict"],"PASS")
+        self.assertIn("cross-part consistency",json.dumps(self.requests[-1]))
+        self.assertEqual("".join(workflow.split_review(work,20000)),work)
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["Developer"])]["calls"],1)
+
+    def test_legacy_long_result_retry_qa_not_developer(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
+        tid=self.create()
+        with self.fake_model([self.plan(),"draft",'{"verdict":"FAIL","feedback":"Result is too long to review safely in this step. Provide a shorter complete deliverable."}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        workflow.control(server,self.pid,tid,"extend",{"rounds":1,"calls":12,"minutes":10})
+        with self.fake_model(['{"verdict":"PASS","feedback":"reviewed existing result"}']):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        state=self.state(tid)
+        self.assertEqual(len(state["steps"][0]["attempts"]),1)
+        self.assertEqual(state["metrics"][str(self.ids["Developer"])]["calls"],1)
+        self.assertEqual(len(state["steps"][0]["attempts"][0]["review_history"]),1)
+
+    def test_extend_keeps_revoked_permissions_and_enforces_caps(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
+        tid=self.create()
+        with self.fake_model([self.plan(),"draft",'{"verdict":"FAIL","feedback":"fix"}']):
+            workflow.run(server,tid)
+        server.execute("update agents set tools=? where id=?",("[]",self.ids["Developer"]))
+        with self.assertRaises(ValueError):
+            workflow.control(server,self.pid,tid,"extend",{"rounds":99,"calls":12,"minutes":10})
+        workflow.control(server,self.pid,tid,"extend",{"rounds":1,"calls":12,"minutes":10})
+        with self.fake_model(["fixed",'{"verdict":"PASS","feedback":"ok"}']):
+            workflow.run(server,tid)
+        self.assertNotIn("tools",self.requests[-2])
+        self.assertEqual(self.task(tid)["status"],"done")
+
+    def test_chunk_review_resumes_at_next_part_after_pause(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
+        tid=self.create()
+        work="X"*32000
+        good='{"verdict":"PASS","feedback":"part evidence"}'
+        def paused():
+            workflow.control(server,self.pid,tid,"pause")
+            return good
+        with self.fake_model([self.plan(),work,paused]):workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"paused")
+        self.assertEqual(len(self.state(tid)["steps"][0]["attempts"][0]["review_parts"]),1)
+        workflow.control(server,self.pid,tid,"resume")
+        with self.fake_model([good,good]):workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"][:300])
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["Developer"])]["calls"],1)
+
     def test_existing_database_migration_preserves_old_task(self):
         # Drop the new column (simulate a v1 database containing old completed work).
         with server.db() as c:

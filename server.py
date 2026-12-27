@@ -154,11 +154,14 @@ TOOLS={
     "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
 }
 
-def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None):
+def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None):
     """Retry incomplete model turns without redoing completed tool calls."""
     context=agent["context"]
     initial=min(4096,max(1024,context//4))
     maximum=min(8192,max(initial,context//2))
+    if token_limit is not None:
+        initial=min(initial,token_limit)
+        maximum=min(maximum,token_limit*2)
     limits=[initial,maximum] if initial<maximum else [initial,initial]
     # Qwen3/3.5 can spend the entire output allowance on thinking. In the
     # multi-agent workflow use their fast mode by default; an administrator
@@ -377,10 +380,10 @@ class Handler(BaseHTTPRequestHandler):
                 if post:self.send_json(workflow.create(api,pid,data),201)
                 else:self.send_json(workflow.chats(api,pid))
                 return
-            control_match=re.fullmatch(r"/api/projects/(\d+)/chat/(\d+)/(approve|pause|resume|cancel)",path)
+            control_match=re.fullmatch(r"/api/projects/(\d+)/chat/(\d+)/(approve|pause|resume|cancel|extend)",path)
             if post and control_match:
                 pid,tid=map(int,control_match.groups()[:2])
-                self.send_json(workflow.control(sys.modules[__name__],pid,tid,control_match[3])); return
+                self.send_json(workflow.control(sys.modules[__name__],pid,tid,control_match[3],data)); return
             match=re.fullmatch(r"/api/projects/(\d+)/(agents|tasks|repo)",path)
             if match:
                 pid=int(match[1]); what=match[2]; one("select id from projects where id=?",(pid,))

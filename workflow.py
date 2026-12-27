@@ -5,6 +5,9 @@ import time
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
+MAX_ROUNDS = 12
+MAX_CALLS = 120
+MAX_MINUTES = 180
 
 def init(c):
     columns={r[1] for r in c.execute("pragma table_info(tasks)")}
@@ -29,7 +32,7 @@ def save_team(api,pid,data):
     if leader not in ids or (reviewer and reviewer not in ids) or leader==reviewer:
         raise ValueError("Select distinct agents from this project")
     rounds=int(data.get("max_rounds",2)); calls=int(data.get("max_calls",24)); minutes=int(data.get("max_minutes",20))
-    if rounds not in (1,2,3) or calls not in (12,24,36,48) or minutes not in (5,10,20,40,60):
+    if not 1<=rounds<=MAX_ROUNDS or not 1<=calls<=MAX_CALLS or not 1<=minutes<=MAX_MINUTES:
         raise ValueError("Invalid execution limits")
     approval=int(data.get("approval",True))
     if approval not in (0,1): raise ValueError("Invalid approval option")
@@ -56,7 +59,8 @@ def create(api,pid,data):
             raise ValueError("Add at least one executor")
     # Keep configuration and permissions stable even if the team is edited later.
     state={"config":cfg, "agents":{str(k):v for k,v in agents.items()}, "phase":"plan" if mode=="workflow" else "discussion",
-           "steps":[], "approved":False,"metrics":{},"calls":0,"active_seconds":0,"error":""}
+           "steps":[], "approved":False,"metrics":{},"calls":0,"active_seconds":0,"error":"",
+           "repo":api.one("select repo from projects where id=?",(pid,))["repo"]}
     with api.db() as c:
         tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",
                       (pid,cfg["leader_id"],prompt,time.time(),mode)).lastrowid
@@ -80,7 +84,8 @@ def chats(api,pid):
         item["control"]=control
     return list(reversed(items))
 
-def control(api,pid,tid,action):
+def control(api,pid,tid,action,data=None):
+    data=data or {}
     with api.db() as c:
         c.execute("begin immediate")
         task=c.execute("select * from tasks where id=? and project_id=? and mode in ('workflow','discussion')",(tid,pid)).fetchone()
@@ -95,6 +100,43 @@ def control(api,pid,tid,action):
         elif action=="resume" and status in ("paused","interrupted"):
             c.execute("update team_runs set control='' where task_id=?",(tid,))
             c.execute("update tasks set status='queued' where id=?",(tid,)); enqueue=True
+        elif action=="extend" and status in ("needs_review","failed","paused","interrupted") and task["mode"]=="workflow":
+            cfg=state["config"]
+            increments=(int(data.get("rounds",0)),int(data.get("calls",0)),int(data.get("minutes",0)))
+            if any(x<0 for x in increments) or not any(increments):
+                raise ValueError("Choose positive additional limits")
+            for key,extra,cap in zip(("max_rounds","max_calls","max_minutes"),increments,(MAX_ROUNDS,MAX_CALLS,MAX_MINUTES)):
+                if cfg[key]+extra>cap: raise ValueError("Maximum workflow limit exceeded: "+key)
+                cfg[key]+=extra
+            note=str(data.get("note","")).strip()[:4000]
+            current_repo=c.execute("select repo from projects where id=?",(pid,)).fetchone()["repo"]
+            if "repo" in state and state["repo"]!=current_repo:
+                raise ValueError("Project repository changed; create a new task instead of continuing old file operations")
+            state["repo"]=current_repo
+            # Permissions cannot be broadened by resuming an old workflow.
+            live={str(a["id"]):a for a in c.execute("select * from agents where project_id=?",(pid,))}
+            for aid,snapshot in state["agents"].items():
+                if aid not in live: raise ValueError("A saved team agent is no longer available")
+                current_tools=set(json.loads(live[aid]["tools"]))
+                snapshot["tools"]=json.dumps([x for x in json.loads(snapshot["tools"]) if x in current_tools])
+            pending=next((x for x in state["steps"] if x["status"]!="pass"),None)
+            if pending:
+                pending["continuation_note"]=note
+                attempts=pending["attempts"]
+                last=attempts[-1] if attempts else None
+                if last and last.get("work") and last.get("review") and not note:
+                    review=last["review"]
+                    # Older releases rejected long artifacts without asking QA.
+                    # Re-review that exact immutable result rather than coding again.
+                    if review.get("code")=="review_limit" or review.get("feedback","").startswith("Result is too long to review safely"):
+                        last.setdefault("review_history",[]).append(review)
+                        last["review"]=None
+                        pending["status"]="reviewing"
+            state["error"]=""
+            state["phase"]="execution" if state["steps"] else "plan"
+            state.setdefault("extensions",[]).append({"time":time.time(),"rounds":increments[0],"calls":increments[1],"minutes":increments[2],"note":note})
+            c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
+            c.execute("update tasks set status='queued',result='' where id=?",(tid,)); enqueue=True
         elif action=="pause" and status in ("queued","running"):
             c.execute("update team_runs set control='pause' where task_id=?",(tid,))
             if status=="queued":
@@ -145,6 +187,19 @@ def review_validate(text):
         raise ValueError("QA did not return valid PASS/FAIL and feedback")
     return {"verdict":verdict,"feedback":feedback[:12000]}
 
+def split_review(text,limit):
+    """Cover every character, preferring line boundaries; never discard content."""
+    chunks=[]
+    start=0
+    while start<len(text):
+        end=min(start+limit,len(text))
+        if end<len(text):
+            newline=text.rfind("\n",start+limit//2,end)
+            if newline>=start: end=newline+1
+        chunks.append(text[start:end])
+        start=end
+    return chunks
+
 def limited_agent(agent,allowed):
     copy=dict(agent)
     copy["tools"]=json.dumps([x for x in json.loads(agent["tools"]) if x in allowed])
@@ -192,7 +247,7 @@ def run(api,tid):
             m["input_tokens"]+=int(event.get("prompt_eval_count") or 0)
             m["seconds"]+=float(event.get("seconds") or 0)
         save()
-    def model_json(agent,prompt):
+    def model_json(agent,prompt,token_limit=2048):
         boundary()
         # Explicit JSON mode, no delegation or writes during planning/review.
         installed={x["name"] for x in api.models()["models"]}
@@ -200,7 +255,7 @@ def run(api,tid):
         a=limited_agent(agent,())
         messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."},
                   {"role":"user","content":prompt}]
-        msg=api.chat_step(a,messages,[],tid,budget,output_format="json",meter=meter,deadline=deadline)
+        msg=api.chat_step(a,messages,[],tid,budget,output_format="json",meter=meter,deadline=deadline,token_limit=token_limit)
         return (msg.get("content") or "").strip()
     def text_agent(agent,prompt,allow,history=False):
         boundary()
@@ -269,23 +324,64 @@ def run(api,tid):
                     fixes=attempts[-2]["review"]["feedback"] if len(attempts)>1 else ""
                     prior=attempts[-2]["work"] if len(attempts)>1 else ""
                     prompt=f"Project request: {task['prompt'][:6000]}\nYour step: {step['task']}\nAcceptance criteria: {step['criteria']}\nDependencies:\n{previous}"
-                    if fixes: prompt+=f"\nRevise previous result:\n{prior[:6000]}\nQA feedback:\n{fixes[:4000]}"
-                    prompt+="\nReturn actual deliverable and note any limitations. Do not delegate; the platform manages the workflow."
+                    if fixes:
+                        executor=agents[str(step["agent_id"])]
+                        prior_limit=max(1000,min(24000,(executor["context"]-min(4096,executor["context"]//4))*2-len(prompt)-len(fixes[:4000])-len(executor["prompt"])-2000))
+                        prior_text=prior[:prior_limit]
+                        if len(prior)>prior_limit: prior_text+="\n[Previous result is longer than context allowance; the rest is not shown.]"
+                        prompt+=f"\nRevise previous result:\n{prior_text}\nQA feedback:\n{fixes[:4000]}"
+                    if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
+                    prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}")
                     current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write"))
                     step["status"]="reviewing"; save()
                 boundary()
                 api.log(tid,f"Workflow {step['id']}: independent QA")
-                review_limit=max(2000,min(16000,reviewer["context"]))
-                if len(current["work"])>review_limit:
-                    current["review"]={"verdict":"FAIL","feedback":"Result is too long to review safely in this step. Provide a shorter complete deliverable or split the request into smaller steps."}
-                else:
-                    qa_prompt=f"Review against acceptance criteria. Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}\nExecutor result:\n{current['work']}\nReturn JSON with verdict PASS or FAIL and concrete feedback. Do not claim code execution; only review supplied result. FAIL if evidence is missing or incomplete."
-                    # QA evaluates the persisted result without write or delegated tools.
-                    raw=model_json(reviewer,qa_prompt)
-                    try: current["review"]=review_validate(raw)
+                qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
+                # Reserve room for reviewer instructions, response and JSON overhead.
+                # This is intentionally a conservative character estimate, not an
+                # exact tokenizer; larger results are reviewed in complete parts.
+                room=(reviewer["context"]-min(2048,reviewer["context"]//2))*2-len(qa_base)-len(reviewer["prompt"])-2000
+                review_limit=max(1000,min(20000,room))
+                chunks=split_review(current["work"],review_limit)
+                def review_json(prompt):
+                    raw=model_json(reviewer,prompt,token_limit=1024)
+                    try: return review_validate(raw)
                     except (ValueError,TypeError,KeyError) as e:
-                        current["review"]={"verdict":"FAIL","feedback":"Invalid QA response: "+str(e)}
+                        return {"verdict":"FAIL","feedback":"Invalid QA response: "+str(e)}
+                if room<1000:
+                    current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The QA prompt and criteria exceed the configured reviewer context. Shorten this step or increase reviewer context for a new task."}
+                elif len(chunks)==1:
+                    qa_prompt=qa_base+"\nExecutor result:\n"+chunks[0]+"\nReview against acceptance criteria. Return JSON verdict PASS or FAIL and concise actionable feedback. Do not claim code execution. FAIL if evidence is missing."
+                    current["review"]=review_json(qa_prompt)
+                else:
+                    parts=current.setdefault("review_parts",[])
+                    current["review_total"]=len(chunks)
+                    save()
+                    # Completed part notes are persistent, including on pause or
+                    # budget exhaustion. One failed part is enough to reject.
+                    for index in range(len(parts),len(chunks)):
+                        if any(p["verdict"]=="FAIL" for p in parts): break
+                        boundary()
+                        api.log(tid,f"Workflow {step['id']}: QA part {index+1}/{len(chunks)}")
+                        context=chunks[index-1][-300:] if index else ""
+                        prompt=qa_base+f"\nPart {index+1} of {len(chunks)} of one deliverable. Prior boundary context: {context}\nFull text of this part:\n{chunks[index]}\nReview local correctness and evidence relevant to the acceptance criteria. Do not reject merely because other parts contain other criteria. Return JSON verdict PASS/FAIL and concrete evidence or issues in feedback (max 800 characters). Do not claim execution."
+                        part=review_json(prompt)
+                        parts.append({"index":index+1,**part})
+                        save()
+                        if part["verdict"]=="FAIL": break
+                    bad=next((x for x in parts if x["verdict"]=="FAIL"),None)
+                    if bad:
+                        current["review"]={"verdict":"FAIL","feedback":f"QA part {bad['index']}/{len(chunks)}: "+bad["feedback"]}
+                    else:
+                        boundary()
+                        # A global review is required even if every isolated part
+                        # passes; summaries are evidence, not proof of execution.
+                        evidence="\n".join(f"Part {x['index']}: {x['feedback']}" for x in parts)
+                        if len(evidence)>max(2000,room):
+                            current["review"]={"verdict":"FAIL","code":"review_evidence_limit","feedback":"The cross-part QA evidence exceeds the reviewer context. Split this step or use a larger reviewer context."}
+                        else:
+                            current["review"]=review_json(qa_base+"\nAll parts were reviewed independently. Evidence from each part:\n"+evidence+"\nCheck cross-part consistency and coverage of every acceptance criterion. Return JSON PASS/FAIL and specific feedback. PASS only if the combined evidence supports all criteria; otherwise FAIL. Do not claim execution.")
                 step["status"]="pass" if current["review"]["verdict"]=="PASS" else "fail"
                 api.log(tid,f"Workflow {step['id']}: {step['status'].upper()}")
                 save()

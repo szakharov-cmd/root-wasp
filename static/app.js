@@ -53,6 +53,8 @@ function chatMessage(t){
   let buttons='';
   if(t.status==='waiting_approval')buttons+=control('approve','Согласовать план','primary');
   if(['paused','interrupted'].includes(t.status))buttons+=control('resume','Продолжить','primary');
+  if(t.mode==='workflow'&&['needs_review','failed','paused','interrupted'].includes(t.status))
+    buttons+=control('extend','Продолжить с новыми лимитами','primary');
   if(['queued','running'].includes(t.status)&&!t.control)buttons+=control('pause','Пауза после этапа');
   if(['queued','running','paused','waiting_approval','interrupted'].includes(t.status)&&t.control!=='cancel')buttons+=control('cancel','Отменить');
   let s='<article class="chat-message"><div class="chat-user panel"><div class="row"><strong>Вы</strong><span class="hint">'+E(new Date(t.created*1000).toLocaleString())+'</span></div><div class="tasktext">'+E(t.prompt)+'</div></div><div class="panel chat-response"><div class="row"><h3>'+E(person(t.agent_id))+' · '+(t.mode==='workflow'?'Поручение':'Обсуждение')+'</h3>'+workflowTag(t.status)+'</div>';
@@ -66,6 +68,8 @@ function chatMessage(t){
       for(const [a,attempt] of step.attempts.entries()){
         s+='<details data-detail="'+t.id+'-'+i+'-'+a+'"><summary>Попытка '+(a+1)+(attempt.review?' · QA '+E(attempt.review.verdict):'')+'</summary>';
         if(attempt.work)s+='<div class="tasktext work-result">'+E(attempt.work)+'</div>';
+        if(attempt.review_parts?.length)s+='<div class="hint">Проверка частей: '+E(attempt.review_parts.length)+' / '+E(attempt.review_total||attempt.review_parts.length)+'</div>'+attempt.review_parts.map(part=>'<div class="qa-result '+(part.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>Часть '+E(part.index)+' · '+E(part.verdict)+'</strong><div class="tasktext">'+E(part.feedback)+'</div></div>').join('');
+        if(attempt.review_history?.length)s+='<div class="hint">Предыдущая проверка сохранена в истории.</div>';
         if(attempt.review)s+='<div class="qa-result '+(attempt.review.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>QA '+E(attempt.review.verdict)+'</strong><div class="tasktext">'+E(attempt.review.feedback)+'</div></div>';
         s+='</details>';
       }
@@ -73,10 +77,15 @@ function chatMessage(t){
     }
     s+='</div>';
   }
-  if(t.status==='needs_review')s+='<p class="notice">Лимит попыток достигнут. Результат не принят QA; отправьте новое поручение после проверки замечаний.</p>';
+  if(t.status==='needs_review'){
+    const failed=steps.find(x=>x.status==='fail');
+    const latest=failed?.attempts?.[failed.attempts.length-1]?.review;
+    s+='<div class="notice"><strong>Лимит попыток достигнут'+(failed?': '+E(failed.title):'')+'</strong><p>Результат не принят QA. Продолжите это поручение — утверждённые этапы не повторятся.</p>'+
+      (latest?.feedback?'<div class="tasktext">'+E(latest.feedback.slice(0,800))+(latest.feedback.length>800?'…':'')+'</div>':'')+'</div>';
+  }
   if(t.status==='failed'&&w.error)s+='<p class="error">'+E(w.error)+'</p>';
   if(t.result){if(t.mode==='discussion')s+='<div class="tasktext">'+E(t.result)+'</div>';else s+='<details data-detail="'+t.id+'-report"><summary>Итоговый отчёт</summary><div class="tasktext">'+E(t.result)+'</div></details>';}
-  if(Object.keys(metrics).length)s+='<details data-detail="'+t.id+'-metrics"><summary>Метрики · '+E(w.calls||0)+' вызовов · '+E(Math.round(w.active_seconds||0))+' сек</summary><div class="metrics-list">'+Object.entries(metrics).map(([id,m])=>'<div class="row"><strong>'+E(person(id))+'</strong><span class="hint">'+E(m.calls)+' выз. · '+E(m.input_tokens)+' вход / '+E(m.tokens)+' выход · '+E(Math.round(m.seconds))+' сек</span></div>').join('')+'</div></details>';
+  if(Object.keys(metrics).length)s+='<details data-detail="'+t.id+'-metrics"><summary>Метрики · '+E(w.calls||0)+' / '+E(w.config?.max_calls||'—')+' вызовов · '+E(Math.round(w.active_seconds||0))+' / '+E((w.config?.max_minutes||0)*60)+' сек</summary><div class="metrics-list">'+Object.entries(metrics).map(([id,m])=>'<div class="row"><strong>'+E(person(id))+'</strong><span class="hint">'+E(m.calls)+' выз. · '+E(m.input_tokens)+' вход / '+E(m.tokens)+' выход · '+E(Math.round(m.seconds))+' сек</span></div>').join('')+'</div></details>';
   if(buttons)s+='<div class="meta">'+buttons+'</div>';
   return s+'</div></article>';
 }
@@ -86,10 +95,21 @@ function teamModal(){
   const lead=cfg.leader_id||state.agents.find(a=>/producer|lead|руковод/i.test(a.name+' '+a.role))?.id||state.agents[0].id;
   const qa=cfg.reviewer_id||state.agents.find(a=>/qa|test|тест/i.test(a.name+' '+a.role)&&a.id!==lead)?.id||0;
   const options=id=>state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===id?'selected':'')+'>'+E(a.name)+' — '+E(a.role)+'</option>').join('');
-  const limits=(name,label,values,current,unit)=>'<label>'+label+'</label><select name="'+name+'">'+values.map(x=>'<option value="'+x+'" '+(x===current?'selected':'')+'>'+x+' '+unit+'</option>').join('')+'</select>';
-  openModal('Команда проекта','<label>Руководитель</label><select name="leader_id">'+options(lead)+'</select><label>Независимый QA</label><select name="reviewer_id"><option value="0">Не назначен (только обсуждение)</option>'+options(qa)+'</select>'+limits('max_rounds','Максимум попыток на этап',[1,2,3],cfg.max_rounds||2,'')+limits('max_calls','Лимит вызовов модели',[12,24,36,48],cfg.max_calls||24,'')+limits('max_minutes','Лимит активного времени',[5,10,20,40,60],cfg.max_minutes||20,'мин')+'<label class="check"><input type="checkbox" name="approval" '+(cfg.approval===0?'':'checked')+'> Согласовывать план перед исполнением</label><p class="hint">Все остальные агенты — возможные исполнители. QA независим и оценивает результат текстом, без запуска тестов.</p>', async d=>{await api('/api/projects/'+state.id+'/team',{...d,approval:d.approval==='on'});state.tab='chat';if(!Number(d.reviewer_id))state.chatMode='discussion'});
+  const limits=(name,label,values,current,unit)=>'<label>'+label+'</label><select name="'+name+'">'+[...new Set([...values,current])].sort((a,b)=>a-b).map(x=>'<option value="'+x+'" '+(x===current?'selected':'')+'>'+x+' '+unit+'</option>').join('')+'</select>';
+  openModal('Команда проекта','<label>Руководитель</label><select name="leader_id">'+options(lead)+'</select><label>Независимый QA</label><select name="reviewer_id"><option value="0">Не назначен (только обсуждение)</option>'+options(qa)+'</select>'+limits('max_rounds','Максимум попыток на этап',[1,2,3,5,8,12],cfg.max_rounds||2,'')+limits('max_calls','Лимит вызовов модели',[12,24,36,48,72,96,120],cfg.max_calls||24,'')+limits('max_minutes','Лимит активного времени',[5,10,20,40,60,90,120,180],cfg.max_minutes||20,'мин')+'<label class="check"><input type="checkbox" name="approval" '+(cfg.approval===0?'':'checked')+'> Согласовывать план перед исполнением</label><p class="hint">Все остальные агенты — возможные исполнители. QA независим и оценивает результат текстом, без запуска тестов.</p>', async d=>{await api('/api/projects/'+state.id+'/team',{...d,approval:d.approval==='on'});state.tab='chat';if(!Number(d.reviewer_id))state.chatMode='discussion'});
+}
+function extendModal(id){
+  const task=state.chats.find(x=>x.id===id);if(!task?.workflow)return;
+  const cfg=task.workflow.config;
+  const options=(name,label,values,remaining,preferred)=>{
+    const allowed=[...new Set(values.map(x=>Math.max(0,Math.min(x,remaining))))].sort((a,b)=>a-b);
+    const chosen=Math.min(preferred,Math.max(0,remaining));
+    return '<label>'+E(label)+'</label><select name="'+name+'">'+allowed.map(x=>'<option value="'+x+'" '+(x===chosen?'selected':'')+'>'+x+'</option>').join('')+'</select>';
+  };
+  openModal('Продолжить поручение','<p class="hint">План, принятые этапы и предыдущие ответы сохранятся. Дополнительные лимиты применяются только к этому поручению.</p>'+options('rounds','Дополнительные попытки на этап',[0,1,2,3,5],12-cfg.max_rounds,2)+options('calls','Дополнительные вызовы модели',[0,12,24,48],120-cfg.max_calls,24)+options('minutes','Дополнительное активное время, мин',[0,10,20,40,60],180-cfg.max_minutes,20)+area('Что уточнить исполнителю (необязательно)','note','Например: ограничь ответ рабочим кодом'),async d=>{await api('/api/projects/'+state.id+'/chat/'+id+'/extend',d)},'Продолжить');
 }
 async function chatControl(id,action){
+  if(action==='extend'){extendModal(id);return}
   if(action==='cancel'&&!window.confirm('Отменить поручение? Завершённые результаты сохранятся.'))return;
   try{await api('/api/projects/'+state.id+'/chat/'+id+'/'+action,{});await refresh()}catch(e){toast(e.message)}
 }
