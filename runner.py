@@ -2,6 +2,7 @@
 import os
 import pathlib
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -18,13 +19,38 @@ MAX_FILES = 1000
 MAX_BYTES = 64 * 1024**2
 IGNORE = {".git", ".rootwasp", ".venv", "venv", "node_modules", ".godot",
           "__pycache__", ".pytest_cache", ".mypy_cache", ".ssh", ".aws", ".gnupg"}
+# NPROC counts all threads of the real UID, including the desktop and Ollama.
+PROCESS_HEADROOM = 64
+
+def uid_threads(proc=pathlib.Path('/proc'), uid=None):
+    uid = os.getuid() if uid is None else uid
+    total = 0
+    for entry in proc.iterdir():
+        if not entry.name.isdigit(): continue
+        try:
+            fields = dict(line.split(':', 1) for line in (entry / 'status').read_text().splitlines() if ':' in line)
+            if int(fields['Uid'].split()[0]) == uid:
+                total += int(fields['Threads'].strip())
+        except (OSError, KeyError, ValueError):
+            continue  # process exited or belongs to an inaccessible user
+    if total < 1: raise ValueError('Unable to count current user threads for safe process limit')
+    return total
+
+def process_limit(count, inherited):
+    # Keep a small allowance above the live UID thread count; never raise inherited limits.
+    target = count + PROCESS_HEADROOM
+    return target if inherited == resource.RLIM_INFINITY else min(target, inherited)
+
 # Separate trusted launcher avoids preexec_fn in the threaded web server.
 LIMITS = """import os, resource, sys
 for kind, limit in [(resource.RLIMIT_CPU, 30), (resource.RLIMIT_AS, 1024**3),
                     (resource.RLIMIT_FSIZE, 1024**2), (resource.RLIMIT_NOFILE, 64),
-                    (resource.RLIMIT_NPROC, 512), (resource.RLIMIT_CORE, 0)]:
+                    (resource.RLIMIT_NPROC, int(sys.argv[1])), (resource.RLIMIT_CORE, 0)]:
+    soft, hard = resource.getrlimit(kind)
+    if soft != resource.RLIM_INFINITY: limit = min(limit, soft)
+    if hard != resource.RLIM_INFINITY: limit = min(limit, hard)
     resource.setrlimit(kind, (limit, limit))
-os.execv(sys.argv[1], sys.argv[1:])
+os.execv(sys.argv[2], sys.argv[2:])
 """
 
 def status():
@@ -105,10 +131,15 @@ def execute(tool, args, root=None, timeout=30):
                 snapshot(root, workspace)
                 if not (workspace / rel).is_dir(): raise ValueError("Test directory not found in snapshot")
                 argv = ["-m", "unittest", "discover", "-s", "/workspace/" + str(rel), "-p", "test*.py"]
+            threads = uid_threads()
+            inherited = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+            nproc_limit = process_limit(threads, inherited)
+            if nproc_limit < threads + 8:
+                raise ValueError(f"Insufficient inherited process limit: {threads} user threads, RLIMIT_NPROC={inherited}. Close unused applications or check systemd resource limits.")
             remaining=timeout-(time.monotonic()-start)
             if remaining<=0: raise ValueError("Time budget exhausted during snapshot")
             with tempfile.TemporaryFile() as output:
-                proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", LIMITS, *command(bwrap, workspace, scripts, argv)],
+                proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", LIMITS, str(nproc_limit), *command(bwrap, workspace, scripts, argv)],
                                         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                         start_new_session=True, env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
                 try:
@@ -137,6 +168,8 @@ def execute(tool, args, root=None, timeout=30):
                     if result["output"].startswith("bwrap:"):
                         result["status"] = "error"
                         result["output"] += "\nSandbox unavailable; no host fallback."
+                        if "Resource temporarily unavailable" in result["output"]:
+                            result["output"] += f"\nUID threads before launch: {threads}; runner NPROC ceiling: {nproc_limit}; inherited NPROC: {inherited}. Check user namespace/cgroup process limits."
     except (OSError, ValueError, TypeError, UnicodeError) as e:
         result["output"] = str(e)
     result["duration"] = round(time.monotonic()-start, 3)
