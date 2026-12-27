@@ -107,10 +107,10 @@ def control(api,pid,tid,action,data=None):
         if action=="approve" and status=="waiting_approval":
             state["approved"]=True
             c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
-            c.execute("update tasks set status='queued' where id=?",(tid,)); enqueue=True
+            c.execute("update tasks set status='queued',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
         elif action=="resume" and status in ("paused","interrupted"):
             c.execute("update team_runs set control='' where task_id=?",(tid,))
-            c.execute("update tasks set status='queued' where id=?",(tid,)); enqueue=True
+            c.execute("update tasks set status='queued',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
         elif action=="extend" and status in ("needs_review","failed","paused","interrupted") and task["mode"]=="workflow":
             cfg=state["config"]
             increments=(int(data.get("rounds",0)),int(data.get("calls",0)),int(data.get("minutes",0)))
@@ -147,7 +147,7 @@ def control(api,pid,tid,action,data=None):
             state["phase"]="execution" if state["steps"] else "plan"
             state.setdefault("extensions",[]).append({"time":time.time(),"rounds":increments[0],"calls":increments[1],"minutes":increments[2],"note":note})
             c.execute("update team_runs set state=?,control='' where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
-            c.execute("update tasks set status='queued',result='' where id=?",(tid,)); enqueue=True
+            c.execute("update tasks set status='queued',result='',stop_requested=0,archived=0 where id=?",(tid,)); enqueue=True
         elif action=="pause" and status in ("queued","running"):
             c.execute("update team_runs set control='pause' where task_id=?",(tid,))
             if status=="queued":
@@ -240,8 +240,12 @@ def run(api,tid):
         with api.db() as c:
             c.execute("update team_runs set state=? where task_id=?",(json.dumps(state,ensure_ascii=False),tid))
             if status is not None:
-                c.execute("update tasks set status=?,result=? where id=?",(status,result or "",tid))
+                c.execute("update tasks set status=case when stop_requested=1 then 'cancelled' else ? end,result=? where id=?",(status,result or "",tid))
+        if status:
+            if result: api.artifact(tid,"report","result.md","report",result,task["agent_id"])
+            api.log(tid,"Workflow "+status,"task_end")
     def boundary():
+        api.check_stop(tid)
         control_value=api.one("select control from team_runs where task_id=?",(tid,))["control"]
         if control_value in ("pause","cancel"):
             save("paused" if control_value=="pause" else "cancelled")
@@ -282,6 +286,7 @@ def run(api,tid):
                 if last.get("review"): parts.append("QA "+last["review"]["verdict"]+": "+last["review"]["feedback"])
         return "\n\n".join(parts)
     try:
+        api.log(tid,"Workflow started","task_start",leader["id"])
         boundary()
         if task["mode"]=="discussion":
             result=text_agent(leader,task["prompt"],("read","list"),history=True)
@@ -344,11 +349,13 @@ def run(api,tid):
                         prompt+=f"\nRevise previous result:\n{prior_text}\nQA feedback:\n{fixes[:4000]}"
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
-                    api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}")
+                    sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
+                    api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
                     current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute"))
                     step["status"]="reviewing"; save()
+                    api.artifact(tid,f"step:{step['id']}:{len(attempts)}",step["id"]+f"-attempt-{len(attempts)}.md","deliverable",current["work"],step["agent_id"])
                 boundary()
-                api.log(tid,f"Workflow {step['id']}: independent QA")
+                api.log(tid,f"Workflow {step['id']}: independent QA","handoff",source=step["agent_id"],target=reviewer["id"])
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
                 if cfg.get("require_tests"):
                     if "execution_review" not in current:
@@ -423,6 +430,8 @@ def run(api,tid):
         state["phase"]="done"; save("done",report())
     except Stop:
         return
+    except api.TaskStopped:
+        state["phase"]="cancelled"; save("cancelled",report())
     except Exception as e:
         state["error"]=str(e)
         api.log(tid,"Workflow failed: "+str(e))

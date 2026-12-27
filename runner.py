@@ -104,7 +104,7 @@ def command(bwrap, workspace, scripts, args):
                   "--setenv", "PYTHONPATH", "/runner:/workspace", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
                   "--setenv", "PYTHONUNBUFFERED", "1", "--", "/usr/bin/python3", "-B", *args]
 
-def execute(tool, args, root=None, timeout=30):
+def execute(tool, args, root=None, timeout=30, cancel=None):
     start = time.monotonic()
     result = {"tool": tool, "status": "error", "exit_code": None, "test_count": 0, "output": ""}
     try:
@@ -142,13 +142,19 @@ def execute(tool, args, root=None, timeout=30):
                 proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", LIMITS, str(nproc_limit), *command(bwrap, workspace, scripts, argv)],
                                         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                         start_new_session=True, env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
-                try:
-                    result["exit_code"] = proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    try: os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError: pass
-                    proc.wait()
-                    result["status"] = "timeout"
+                end=time.monotonic()+remaining
+                while True:
+                    try:
+                        result["exit_code"] = proc.wait(timeout=min(0.25,max(0,end-time.monotonic())) if cancel else remaining)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancel and cancel(): result["status"]="cancelled"
+                        elif time.monotonic()>=end or not cancel: result["status"]="timeout"
+                        else: continue
+                        try: os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        proc.wait()
+                        break
                 output.seek(0)
                 data = output.read(MAX_OUTPUT+1)
                 result["output"] = data[:MAX_OUTPUT].decode("utf-8", errors="replace")
@@ -156,7 +162,7 @@ def execute(tool, args, root=None, timeout=30):
             if tool in TEST_TOOLS:
                 match = re.findall(r"^Ran (\d+) tests? in ", result["output"], re.M)
                 result["test_count"] = int(match[-1]) if match else 0
-            if result["status"] != "timeout":
+            if result["status"] not in ("timeout","cancelled"):
                 if result["exit_code"] == 0:
                     if tool in TEST_TOOLS:
                         skipped = sum(int(n) for n in re.findall(r"(?:skipped|expected failures)=(\d+)", result["output"]))

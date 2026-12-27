@@ -8,31 +8,149 @@ function current(){return state.projects.find(p=>p.id===state.id)}
 function compat(size,ctx=16384){if(!size)return ['unknown','Неизвестно',0];const h=state.status?.hardware||{}, estimate=size+Math.max(1.5*1024**3,size*.12)+Math.max(0,ctx-4096)*.00012*1024**3;const gpu=Math.max(0,...(h.gpus||[]).map(x=>x.free)); const ram=h.ram_available||0;if(gpu&&estimate<=gpu)return ['good','Вероятно GPU',estimate];if(!gpu&&!ram)return ['','Нет данных',estimate];if(estimate<=gpu+Math.max(0,ram-4*1024**3))return ['warn','Возможен offload',estimate];return ['bad','Мало памяти',estimate]}
 function tag(v,c=''){return '<span class="tag '+c+'">'+E(v)+'</span>'}
 function modelInfo(name,ctx){const m=localStatus().models.find(x=>x.name===name);return compat(m?.size,ctx)}
-function side(){ $('#projects').innerHTML=state.projects.map(p=>'<button class="nav '+(p.id===state.id&&state.tab!=='system'?'active':'')+'" data-project="'+p.id+'"><b class="nav-symbol">▧</b><span>'+E(p.name)+'</span></button>').join('')||'<div class="hint">Пока нет проектов</div>';$('#settings').classList.toggle('active',state.tab==='system');$('#connection').className='tag '+(localStatus().online?'good':'warn');$('#connection').textContent=localStatus().online?'● Ollama подключена':'○ Ollama недоступна'}
+const ACTIVE=['queued','running','waiting_approval','paused','interrupted'];
+const taskTitle=t=>(t.prompt||'Поручение').trim().split('\n')[0].slice(0,100);
+const date=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const actions=(name,label,cls='secondary')=>'<button class="'+cls+'" data-act="'+name+'">'+E(label)+'</button>';
+const tabs=[['chat','Обзор'],['tasks','Задачи'],['artifacts','Артефакты'],['journal','Журнал'],['agents','Команда'],['repo','Репозиторий']];
+Object.assign(state,{selected:null,detail:null,detailTab:'overview',archive:false,search:'',artifacts:[],journal:[],trash:[],polling:false});
+function side(){
+  $('#projects').innerHTML=state.projects.map(p=>'<div class="project-nav"><button class="nav '+(p.id===state.id&&state.tab!=='system'&&state.tab!=='trash'?'active':'')+'" data-project="'+p.id+'"><span class="project-icon">'+E(p.name.slice(0,1).toUpperCase())+'</span><span>'+E(p.name)+'</span></button>'+(p.id===state.id&&state.tab!=='system'&&state.tab!=='trash'?'<div class="subnav">'+tabs.map(([id,label])=>'<button class="nav '+(state.tab===id?'active':'')+'" data-tab="'+id+'"><span class="nav-glyph">'+({chat:'⌂',tasks:'☷',artifacts:'▤',journal:'≡',agents:'◎',repo:'⑂'}[id])+'</span>'+label+'</button>').join('')+'</div>':'')+'</div>').join('')||'<div class="hint">Пока нет проектов</div>';
+  $('#settings').classList.toggle('active',state.tab==='system');$('#trash-nav').classList.toggle('active',state.tab==='trash');
+  $('#connection').className='tag '+(localStatus().online?'good':'warn');$('#connection').textContent=localStatus().online?'● Ollama online':'○ Ollama offline';
+}
+async function loadProject(pid,full=false){
+  const base='/api/projects/'+pid;
+  const [tasks,agents,team]=await Promise.all([api(base+'/workspace'),full?api(base+'/agents'):Promise.resolve(state.agents),full?api(base+'/team'):Promise.resolve(state.team)]);
+  if(state.id!==pid)return;
+  state.tasks=tasks;state.agents=agents;state.team=team;
+  if(state.selected&&!tasks.some(t=>t.id===state.selected))state.selected=null;
+  if(!state.selected&&state.tab==='chat') state.selected=tasks.find(t=>!t.archived&&ACTIVE.includes(t.status))?.id||null;
+  const selected=state.selected;
+  if(selected&&['chat','tasks'].includes(state.tab)){
+    const d=await api(base+'/tasks/'+selected);
+    if(state.id===pid&&state.selected===selected){state.detail=d;state.chats=[d]}
+  }else{state.detail=null;state.chats=[]}
+  if(state.tab==='artifacts')state.artifacts=await api(base+'/artifacts');
+  if(state.tab==='journal')state.journal=await api(base+'/journal');
+}
 async function refresh(){
-  state.status=await api('/api/status');state.projects=await api('/api/projects');
-  if(!state.id&&state.projects.length)state.id=state.projects[0].id;
-  const pid=state.id;
-  if(pid){
-    const base='/api/projects/'+pid;
-    const values=await Promise.all([api(base+'/agents'),api(base+'/tasks'),api(base+'/team'),api(base+'/chat')]);
-    if(state.id!==pid)return;
-    [state.agents,state.tasks,state.team,state.chats]=values;
-  }
+  [state.status,state.projects,state.trash]=await Promise.all([api('/api/status'),api('/api/projects'),api('/api/trash')]);
+  if(!state.projects.some(p=>p.id===state.id)){state.id=state.projects[0]?.id||null;state.selected=null;state.detail=null}
+  if(state.id&&state.tab!=='system'&&state.tab!=='trash')await loadProject(state.id,true);
   render();
 }
-function render(){side();const p=current();$('#crumb').textContent=state.tab==='system'?'Workspace / Система':p?'Workspace / '+p.name:'Workspace';if(state.tab==='system'){renderSystem();return}if(!p){$('#content').innerHTML='<div class="topline"><div><h1>Ваши проекты</h1><p class="muted">Создайте отдельное рабочее пространство для каждой команды.</p></div></div><div class="empty"><h2>Начните с первого проекта</h2><p>Игры, продукты и личные ассистенты — каждый со своими агентами.</p><button class="primary" data-act="project">+ Создать проект</button></div>';return}
-let body='<div class="topline"><div><h1>'+E(p.name)+'</h1><p class="muted">'+E(p.description||'Локальное рабочее пространство')+'</p></div><button class="primary" data-act="agent">+ Создать агента</button></div><div class="tabs">'+[['chat','Чат команды'],['agents','Агенты'],['tasks','Задачи'],['repo','Репозиторий']].map(([id,label])=>'<button class="tab '+(state.tab===id?'active':'')+'" data-tab="'+id+'">'+label+'</button>').join('')+'</div>';
-if(state.tab==='chat'){body+=renderChat()}
-if(state.tab==='agents'){body+='<div class="row"><h2>Команда <span class="muted">· '+state.agents.length+'</span></h2>'+tag('Очередь: 1 активный запрос')+'</div><p class="hint">Агенты одного проекта используют общую локальную GPU. Делегирование выполняется последовательно.</p>';if(state.agents.length){const checks=state.agents.map(a=>modelInfo(a.model,a.context)), max=Math.max(...checks.map(x=>x[2])), bad=checks.some(x=>x[0]==='bad'),warn=checks.some(x=>x[0]==='warn'),unknown=checks.some(x=>!x[2]);body+='<div class="panel row"><div><h3>Совместимость команды</h3><div class="hint">Пиковая оценка одного запроса: '+fmt(max)+'</div></div>'+tag(bad?'Мало памяти':unknown?'Не все модели загружены':warn?'Возможен offload':'Вероятно совместима',bad?'bad':unknown||warn?'warn':'good')+'</div>'};body+='<div class="section-title"></div>';if(!state.agents.length)body+='<div class="empty"><h2>Добавьте первого агента</h2><p>Выберите роль, модель и доступные инструменты.</p><button class="primary" data-act="agent">Создать агента</button></div>';else body+='<div class="grid">'+state.agents.map(a=>{let [c,t]=modelInfo(a.model,a.context);return '<article class="panel"><div class="agent-head"><div class="avatar">'+E(a.name.slice(0,2).toUpperCase())+'</div><div><h3>'+E(a.name)+'</h3><div class="muted">'+E(a.role)+'</div></div></div><div class="mono">'+E(a.model)+'</div><div class="meta">'+tag(t,c)+tag(a.context/1024+'K context')+'</div><div class="hint">Инструменты: '+E(JSON.parse(a.tools).join(', ')||'нет')+'</div><div class="agent-actions"><button class="secondary" data-edit="' +a.id+'">Настроить</button><button class="secondary" data-task="'+a.id+'">Поручение →</button></div></article>'}).join('')+'</div>'}
-if(state.tab==='tasks'){body+='<div class="section-title"><h2>История поручений</h2><button class="secondary" data-act="task">+ Поручение</button></div>';if(!state.tasks.length)body+='<div class="empty">Нет запущенных поручений.</div>';else body+='<div class="task-list">'+state.tasks.map(t=>{let a=state.agents.find(a=>a.id===t.agent_id), cls=t.status==='done'?'good':t.status==='failed'||t.status==='interrupted'?'bad':'warn', label={done:'Готово',running:'Выполняется',queued:'В очереди',failed:'Ошибка',interrupted:'Прервано',waiting_approval:'Согласование',paused:'Пауза',needs_review:'Требует решения',cancelled:'Отменено'}[t.status]||t.status;return '<article class="panel"><div class="taskhead"><h3>'+E(a?.name||'Агент')+'</h3>'+tag(label,cls)+'</div><p class="tasktext muted">'+E(t.prompt)+'</p>'+(t.result?'<div class="tasktext">'+E(t.result)+'</div>':'')+'<details><summary class="hint">Журнал действий</summary><div class="logs">'+E(JSON.parse(t.logs).map(x=>new Date(x.time*1000).toLocaleTimeString()+' '+x.message).join('\n')||'Пока пусто')+'</div></details>'+executionPanel(t,id=>state.agents.find(a=>a.id===id)?.name||id)+'</article>'}).join('')+'</div>'}
-if(state.tab==='repo'){body+='<article class="panel"><h2>Git-репозиторий</h2><p class="muted">Проект может работать с клоном публичного GitHub-репозитория или существующей локальной копией.</p>'+(p.repo?'<div class="repo-path">'+E(p.repo)+'</div>':'<div class="notice">Репозиторий пока не подключён.</div>')+'<div class="meta"><button class="primary" data-act="repo">Подключить GitHub</button><button class="secondary" data-act="local">Локальная папка</button></div><p class="hint">Без авторизации доступно клонирование публичных репозиториев. Для приватного репозитория подключите уже скачанную локальную копию. Запись разрешена только в управляемые клоны, если явно включён инструмент write.</p></article>'}
-const focus=document.activeElement?.id==='chat-prompt';
-const cursor=focus?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
-const opened=new Set([...document.querySelectorAll('details[data-detail][open]')].map(x=>x.dataset.detail));
-$('#content').innerHTML=body;
-document.querySelectorAll('details[data-detail]').forEach(x=>{if(opened.has(x.dataset.detail))x.open=true});
-if(focus&&$('#chat-prompt')){$('#chat-prompt').focus();$('#chat-prompt').setSelectionRange(...cursor)}
+function render(){
+  side();const p=current();
+  $('#crumb').textContent=state.tab==='system'?'Система и модели':state.tab==='trash'?'Корзина':p?p.name+' / '+(tabs.find(t=>t[0]===state.tab)?.[1]||'Обзор'):'RootWasp';
+  if(state.tab==='system'){renderSystem();return}
+  if(state.tab==='trash'){$('#content').innerHTML='<div class="topline"><div><h1>Корзина</h1><p class="muted">Удалённые проекты, которые можно восстановить.</p></div></div>'+(state.trash.length?'<div class="listbox">'+state.trash.map(p=>'<div class="list-row"><div><strong>'+E(p.name)+'</strong><div class="hint">'+E(p.description)+'</div></div><div class="meta"><button class="secondary" data-restore="'+p.id+'">Восстановить</button><button class="danger" data-purge="'+p.id+'">Удалить навсегда</button></div></div>').join('')+'</div>':'<div class="empty">Корзина пуста.</div>');return}
+  if(!p){$('#content').innerHTML='<div class="welcome"><h1>Ваше рабочее пространство</h1><p>Создайте первый проект и соберите команду.</p>'+actions('project','+ Новый проект','primary')+'</div>';return}
+  let body='<div class="project-title"><div><div class="eyebrow">Проект</div><h1>'+E(p.name)+'</h1>'+(p.description?'<p class="muted">'+E(p.description)+'</p>':'')+'</div><button class="icon subtle" data-act="trash-project" title="Переместить проект в корзину">⋯</button></div>';
+  if(state.tab==='chat')body+=renderHome();
+  if(state.tab==='tasks')body+=renderTaskList();
+  if(state.tab==='artifacts')body+='<div class="section-title"><h2>Артефакты</h2><span class="hint">'+state.artifacts.length+' файлов</span></div>'+artifactList(state.artifacts);
+  if(state.tab==='journal')body+='<div class="section-title"><h2>Журнал проекта</h2><span class="hint">До 300 последних событий</span></div>'+journalList(state.journal,true);
+  if(state.tab==='agents')body+=renderAgents();
+  if(state.tab==='repo')body+='<article class="panel"><div class="row"><h2>Репозиторий</h2>'+tag(p.repo?'Подключён':'Не подключён',p.repo?'good':'')+'</div>'+(p.repo?'<div class="repo-path">'+E(p.repo)+'</div>':'<p class="muted">Подключите GitHub или локальный checkout.</p>')+'<div class="meta">'+actions('repo','Подключить GitHub','primary')+actions('local','Локальная папка')+'</div><p class="hint">Агенты могут записывать файлы только в управляемый клон с разрешением на запись.</p></article>';
+  const focus=document.activeElement?.id==='chat-prompt'||document.activeElement?.id==='task-search';
+  const focusId=focus?document.activeElement.id:null;
+  const cursor=focus?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
+  const opened=new Set([...document.querySelectorAll('details[data-detail][open]')].map(x=>x.dataset.detail));
+  const y=window.scrollY;
+  $('#content').innerHTML=body;
+  document.querySelectorAll('details[data-detail]').forEach(x=>{if(opened.has(x.dataset.detail))x.open=true});
+  if(focusId&&document.getElementById(focusId)){const el=document.getElementById(focusId);el.focus({preventScroll:true});el.setSelectionRange(...cursor)}
+  window.scrollTo(0,y);
+  drawCharts();
+}
+function renderAgents(){
+  return '<div class="section-title"><h2>Команда <span class="muted">· '+state.agents.length+'</span></h2><div class="meta">'+actions('team','Настроить команду')+actions('agent','+ Агент','primary')+'</div></div>'+
+  (state.team?'<div class="team-strip"><span>Руководитель <strong>'+E(roleName(state.team.leader_id))+'</strong></span><span>QA <strong>'+E(roleName(state.team.reviewer_id))+'</strong></span><span>'+E(state.team.max_calls)+' вызовов / '+E(state.team.max_minutes)+' мин</span></div>':'')+
+  (state.agents.length?'<div class="grid">'+state.agents.map(a=>{let [c,t]=modelInfo(a.model,a.context);return '<article class="panel agent"><div class="agent-head"><div class="avatar">'+E(a.name.slice(0,2).toUpperCase())+'</div><div><h3>'+E(a.name)+'</h3><div class="muted">'+E(a.role)+'</div></div></div><div class="mono">'+E(a.model)+'</div><div class="meta">'+tag(t,c)+tag(a.context/1024+'K context')+'</div><div class="hint">Инструменты: '+E(JSON.parse(a.tools).join(', ')||'нет')+'</div><div class="agent-actions"><button class="secondary" data-edit="'+a.id+'">Настроить</button><button class="secondary" data-task="'+a.id+'">Поручение</button></div></article>'}).join('')+'</div>':'<div class="empty">В проекте ещё нет агентов.</div>');
+}
+function renderHome(){
+  const active=state.tasks.filter(t=>!t.archived&&ACTIVE.includes(t.status));
+  let out='<div class="section-title"><h2>Рабочая область</h2><span class="hint">'+active.length+' активных · '+state.tasks.filter(t=>t.status==='done').length+' завершено</span></div>';
+  out+=renderChat();
+  if(state.detail&&state.selected)out+=renderTaskDetail(state.detail);
+  else if(active.length)out+=taskRows(active);
+  const recent=state.tasks.filter(t=>!t.archived&&!ACTIVE.includes(t.status)).slice(0,5);
+  out+='<div class="section-title"><h2>Недавние задачи</h2><button class="secondary" data-tab="tasks">Все задачи</button></div>'+taskRows(recent);
+  return out;
+}
+function taskRows(items){
+  return items.length?'<div class="listbox">'+items.map(t=>'<div class="list-row task-row '+(t.id===state.selected?'selected':'')+'"><button class="task-link" data-open-task="'+t.id+'"><span class="task-dot '+E(t.status)+'"></span><span><strong>'+E(taskTitle(t))+'</strong><small>'+E(roleName(t.agent_id))+' · '+E(date(t.created))+'</small></span></button>'+workflowTag(t.status)+(t.archived?'<button class="icon" data-unarchive="'+t.id+'" title="Восстановить из архива">↶</button>':!ACTIVE.includes(t.status)?'<button class="icon" data-archive="'+t.id+'" title="Архивировать">⊟</button>':'')+'</div>').join('')+'</div>':'<div class="empty compact">Нет задач.</div>';
+}
+function renderTaskList(){
+  const items=state.tasks.filter(t=>Boolean(t.archived)===state.archive&&(!state.search||t.prompt.toLowerCase().includes(state.search.toLowerCase())));
+  return '<div class="section-title"><h2>Задачи</h2>'+actions('task','+ Поручение','primary')+'</div><div class="filterrow"><div class="segmented"><button class="'+(!state.archive?'active':'')+'" data-archive-view="0">Текущие</button><button class="'+(state.archive?'active':'')+'" data-archive-view="1">Архив</button></div><input id="task-search" placeholder="Поиск поручения" value="'+E(state.search)+'"></div>'+taskRows(items)+(state.detail?renderTaskDetail(state.detail):'');
+}
+function artifactList(items){
+  if(!items.length)return '<div class="empty compact">Артефакты появятся после работы агентов.</div>';
+  return '<div class="listbox">'+items.map(a=>'<div class="list-row"><button class="task-link" data-artifact="'+a.id+'"><span class="file-icon">▤</span><span><strong>'+E(a.name)+'</strong><small>'+E(({file:'Файл проекта',deliverable:'Результат этапа',report:'Отчёт',execution:'Вывод исполнения',source:'Исходный код'})[a.kind]||a.kind)+' · #'+a.task_id+' · '+E(date(a.created))+' · '+Math.ceil(a.size/1024)+' КБ</small></span></button><a class="secondary download" href="/api/projects/'+state.id+'/artifacts/'+a.id+'/download" download>↓</a></div>').join('')+'</div>';
+}
+function nameFor(t,id){return t?.workflow?.participants?.[String(id)]?.name||roleName(id)}
+function journalList(events,project=false){
+  if(!events.length)return '<div class="empty compact">Событий пока нет.</div>';
+  return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+e.task_id+'</button>':'')+'</span></div>').join('')+'</div>';
+}
+function timeline(t){
+  const events=t.events||[], handoffs=events.filter(e=>e.kind==='handoff');
+  const actors=Object.values(t.workflow?.participants||{}).filter(a=>events.some(e=>[e.agent_id,e.source_id,e.target_id].includes(a.id)));
+  const ids=[...new Set(events.flatMap(e=>[e.agent_id,e.source_id,e.target_id]).filter(Boolean))];
+  const starts=events.filter(e=>e.kind==='model_start'), ends=events.filter(e=>e.kind==='model_end');
+  const end=t.status==='running'?Math.max(Date.now()/1000,events.at(-1)?.time||t.created):events.at(-1)?.time||t.created;
+  const span=Math.max(1,end-t.created);
+  let rows=ids.map(id=>{
+    const segments=starts.filter(e=>e.agent_id===id).map(e=>{
+      const finish=ends.find(x=>x.agent_id===id&&x.id>e.id);
+      const stop=finish?.time||end;
+      const left=Math.max(0,100*(e.time-t.created)/span), width=Math.max(.6,100*(stop-e.time)/span);
+      return '<span class="timeline-segment '+(!finish&&t.status==='running'?'live':'')+'" data-left="'+Math.min(100,left).toFixed(2)+'" data-width="'+Math.min(100-left,width).toFixed(2)+'" title="'+E(nameFor(t,id))+' · '+Math.round(stop-e.time)+' сек"></span>'
+    }).join('');
+    return '<div class="lane"><div class="lane-label">'+E(nameFor(t,id))+'</div><div class="lane-track">'+segments+'</div></div>';
+  }).join('');
+  return '<section class="panel"><div class="row"><h3>Время работы агентов</h3><span class="hint">'+Math.round(span)+' сек</span></div>'+(rows?'<div class="timeline">'+rows+'<div class="axis"><span>0 с</span><span>'+Math.round(span/2)+' с</span><span>'+Math.round(span)+' с</span></div></div>':'<p class="hint">Для старой задачи структурированный таймлайн не записывался.</p>')+'</section><section class="panel stacked"><h3>Передачи между агентами</h3>'+(handoffs.length?'<div class="handoff-list">'+handoffs.map(e=>'<div class="handoff"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="person-chip">'+E(nameFor(t,e.source_id))+'</span><span class="handoff-arrow">→</span><span class="person-chip">'+E(nameFor(t,e.target_id))+'</span><small>'+E(e.message)+'</small></div>').join('')+'</div>':'<p class="hint">Передач пока не зафиксировано.</p>')+'</section>';
+}
+function resourcePanel(t){
+  const samples=t.samples||[],last=samples.at(-1)||{};
+  const tiles=[['cpu','CPU',last.cpu==null?'—':Math.round(last.cpu)+'%','#ac784c'],['gpu','GPU',last.gpu==null?'—':Math.round(last.gpu)+'%','#5e8e74'],['ram','RAM',last.ram_used==null?'—':fmt(last.ram_used)+' / '+fmt(last.ram_total),'#748fab'],['vram','VRAM',last.vram_used==null?'—':fmt(last.vram_used)+' / '+fmt(last.vram_total),'#a48db5']];
+  const m=t.workflow?.metrics||{};
+  return '<div class="resource-grid">'+tiles.map(([key,label,val,color])=>'<div class="panel resource-card"><span class="muted">'+label+'</span><strong>'+E(val)+'</strong><canvas class="resource-chart" data-series="'+key+'" data-color="'+color+'" aria-label="График '+label+'"></canvas></div>').join('')+'</div><p class="hint">Нагрузка всей машины, не только задачи. Выборка каждые 2 секунды во время выполнения. '+(samples.length?E(date(last.time)):'Нет записанных измерений.')+'</p>'+(Object.keys(m).length?'<section class="panel stacked"><h3>Метрики агентов</h3>'+Object.entries(m).map(([id,x])=>'<div class="list-row"><strong>'+E(nameFor(t,id))+'</strong><span class="hint">'+x.calls+' выз. · '+x.input_tokens+' вход · '+x.tokens+' выход · '+Math.round(x.seconds)+' с</span></div>').join('')+'</section>':'');
+}
+function drawCharts(){
+  document.querySelectorAll(".timeline-segment[data-left]").forEach(el=>{el.style.setProperty("--left",el.dataset.left+"%");el.style.setProperty("--width",el.dataset.width+"%")});
+  const samples=state.detail?.samples||[];
+  document.querySelectorAll('canvas[data-series]').forEach(canvas=>{
+    const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;
+    const dpr=window.devicePixelRatio||1;canvas.width=w*dpr;canvas.height=h*dpr;const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);
+    const color=canvas.dataset.color,key=canvas.dataset.series;ctx.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue('--line');ctx.lineWidth=1;
+    for(let i=1;i<=3;i++){ctx.beginPath();ctx.moveTo(0,h*i/4);ctx.lineTo(w,h*i/4);ctx.stroke()}
+    const times=samples.map(s=>s.time),start=times[0]||0,span=Math.max(1,(times.at(-1)||0)-start);
+    const value=s=>key==='ram'?(s.ram_total&&s.ram_used!=null?100*s.ram_used/s.ram_total:null):key==='vram'?(s.vram_total&&s.vram_used!=null?100*s.vram_used/s.vram_total:null):s[key];
+    ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();let drawing=false;
+    for(const s of samples){const v=value(s);if(v==null){drawing=false;continue}const x=(s.time-start)/span*w,y=h-3-Math.min(100,Math.max(0,v))*(h-6)/100;if(!drawing){ctx.moveTo(x,y);drawing=true}else ctx.lineTo(x,y)}ctx.stroke();
+    if(samples.length===1){const v=value(samples[0]);if(v!=null){ctx.fillStyle=color;ctx.beginPath();ctx.arc(w/2,h-3-v*(h-6)/100,3,0,Math.PI*2);ctx.fill()}}
+  });
+}
+function renderTaskDetail(t){
+  const w=t.workflow||{};
+  const control=(name,label,cls='secondary')=>'<button class="'+cls+'" data-chat-action="'+name+'" data-chat-id="'+t.id+'">'+E(label)+'</button>';
+  let buttons='';
+  if(t.status==='waiting_approval')buttons+=control('approve','Согласовать','primary');
+  if(['paused','interrupted'].includes(t.status)&&t.mode!=='direct')buttons+=control('resume','Продолжить','primary');
+  if(t.mode==='workflow'&&['needs_review','failed','paused','interrupted'].includes(t.status))buttons+=control('extend','Увеличить лимиты');
+  if(['queued','running'].includes(t.status)&&t.mode!=='direct'&&!t.control&&!t.stop_requested)buttons+=control('pause','Пауза');
+  if(ACTIVE.includes(t.status)&&!t.stop_requested)buttons+='<button class="danger" data-stop-task="'+t.id+'">■ Остановить</button>';
+  if(t.stop_requested&&t.status==='running')buttons+='<span class="hint">Останавливаем…</span>';
+  if(!ACTIVE.includes(t.status))buttons+='<button class="secondary" data-'+(t.archived?'unarchive':'archive')+'="'+t.id+'">'+(t.archived?'Восстановить':'В архив')+'</button>';
+  const list=[['overview','Результат'],['timeline','Таймлайн'],['resources','Ресурсы'],['logs','Журнал'],['artifacts','Артефакты']];
+  const sample=t.samples?.at(-1);
+  const pct=(a,b)=>a==null||!b?'—':Math.round(100*a/b)+'%';
+  const live=t.status==='running'?'<div class="live-strip"><span class="live-dot"></span><span>CPU '+E(sample?.cpu==null?'—':Math.round(sample.cpu)+'%')+'</span><span>GPU '+E(sample?.gpu==null?'—':Math.round(sample.gpu)+'%')+'</span><span>RAM '+E(pct(sample?.ram_used,sample?.ram_total))+'</span><span>VRAM '+E(pct(sample?.vram_used,sample?.vram_total))+'</span><button class="inline-link" data-detail-tab="resources">Графики</button></div>':'';
+  let content=state.detailTab==='timeline'?timeline(t):state.detailTab==='resources'?resourcePanel(t):state.detailTab==='logs'?journalList(t.events||[])+executionPanel(t,id=>nameFor(t,id)):state.detailTab==='artifacts'?artifactList(t.artifacts||[]):chatMessage(t);
+  return '<section class="task-detail"><div class="detail-heading"><div class="row"><span class="eyebrow">Задача #'+t.id+'</span><button class="icon" data-close-task title="Закрыть задачу">×</button></div><h2>'+E(taskTitle(t))+'</h2><div class="row detail-actions"><div>'+workflowTag(t.status)+' <span class="hint">'+E(date(t.created))+'</span></div><div class="meta">'+buttons+'</div></div>'+live+'</div><div class="tabs detail-tabs">'+list.map(([id,label])=>'<button class="tab '+(state.detailTab===id?'active':'')+'" data-detail-tab="'+id+'">'+label+(id==='artifacts'?' · '+(t.artifacts?.length||0):'')+'</button>').join('')+'</div>'+content+'</section>';
 }
 const workflowLabels={queued:'В очереди',running:'Выполняется',waiting_approval:'Ожидает согласования',paused:'На паузе',interrupted:'Прервано',done:'Готово',failed:'Ошибка',needs_review:'Требует решения',cancelled:'Отменено',pending:'Ожидает',working:'Исполнение',reviewing:'Проверка',pass:'QA PASS',fail:'QA FAIL'};
 function executionPanel(t, person){const runs=t.executions||[];if(!runs.length)return '';return '<details data-detail="'+t.id+'-executions"><summary>Исполнение кода · '+runs.length+'</summary>'+runs.map(r=>'<div class="workflow-step"><div class="row"><strong>#'+E(r.id)+' · '+E(person(r.agent_id))+' · '+E(r.tool)+'</strong>'+tag(r.status,['passed','completed'].includes(r.status)?'good':'bad')+'</div><div class="hint">'+E(r.duration)+' сек · exit '+E(r.exit_code??'—')+' · тестов '+E(r.test_count)+'</div><pre class="tasktext logs">'+E(r.output)+'</pre></div>').join('')+'</details>'}
@@ -43,7 +161,7 @@ function renderChat(){
   const c=state.team, able=state.agents.length>=3&&c.reviewer_id;
   if(!able&&state.chatMode==='workflow')state.chatMode='discussion';
   let html='<article class="panel team-head"><div class="row"><div><h3>Руководитель: '+E(roleName(c.leader_id))+'</h3><div class="hint">QA: '+E(roleName(c.reviewer_id))+' · '+E(c.max_rounds)+' попытки · '+E(c.max_calls)+' вызовов · '+E(c.max_minutes)+' мин</div></div><button class="secondary" data-act="team">Настроить</button></div></article>';
-  html+='<div class="chat-thread">'+(state.chats.length?state.chats.map(chatMessage).join(''):'<div class="empty"><h2>Начните работу с командой</h2><p>Обсудите идею с руководителем или запустите поручение с планом и проверкой QA.</p></div>')+'</div>';
+
   html+='<form id="chat-form" class="panel chat-composer"><label for="chat-mode">Режим</label><select id="chat-mode" name="mode"><option value="discussion" '+(state.chatMode==='discussion'?'selected':'')+'>Обсудить с руководителем</option><option value="workflow" '+(state.chatMode==='workflow'?'selected':'')+(able?'':' disabled')+'>Поручение команде</option></select><label for="chat-prompt">Сообщение</label><textarea id="chat-prompt" maxlength="12000" name="prompt" placeholder="Например: разработайте механику инвентаря и проверьте её критерии" required>'+E(state.chatDraft)+'</textarea><div class="row chat-actions"><span class="hint">'+(state.chatMode==='workflow'&&c.approval?'План потребует согласования перед выполнением.':state.chatMode==='workflow'?'План запускается после формирования.':'Ответит руководитель, без исполнения задач.')+'</span><button class="primary" type="submit" '+(state.chatBusy||(!able&&state.chatMode==='workflow')?'disabled':'')+'>'+(state.chatBusy?'Отправка…':'Отправить')+'</button></div></form>';
   return html;
 }
@@ -58,7 +176,7 @@ function chatMessage(t){
     buttons+=control('extend','Продолжить с новыми лимитами','primary');
   if(['queued','running'].includes(t.status)&&!t.control)buttons+=control('pause','Пауза после этапа');
   if(['queued','running','paused','waiting_approval','interrupted'].includes(t.status)&&t.control!=='cancel')buttons+=control('cancel','Отменить');
-  let s='<article class="chat-message"><div class="chat-user panel"><div class="row"><strong>Вы</strong><span class="hint">'+E(new Date(t.created*1000).toLocaleString())+'</span></div><div class="tasktext">'+E(t.prompt)+'</div></div><div class="panel chat-response"><div class="row"><h3>'+E(person(t.agent_id))+' · '+(t.mode==='workflow'?'Поручение':'Обсуждение')+'</h3>'+workflowTag(t.status)+'</div>';
+  let s='<article class="chat-message"><div class="chat-user panel"><div class="row"><strong>Вы</strong><span class="hint">'+E(new Date(t.created*1000).toLocaleString())+'</span></div><div class="tasktext">'+E(t.prompt)+'</div></div><div class="panel chat-response"><div class="row"><h3>'+E(person(t.agent_id))+' · '+(t.mode==='workflow'?'Поручение':t.mode==='direct'?'Прямое поручение':'Обсуждение')+'</h3>'+workflowTag(t.status)+'</div>';
   if(t.mode==='workflow'&&t.status==='running'&&w.phase==='plan')s+='<p class="hint">Руководитель формирует план…</p>';
   if(t.control&&t.status==='running')s+='<p class="hint">Запрошена '+(t.control==='pause'?'пауза':'отмена')+' — после текущего этапа.</p>';
   if(steps.length){
@@ -85,10 +203,8 @@ function chatMessage(t){
       (latest?.feedback?'<div class="tasktext">'+E(latest.feedback.slice(0,800))+(latest.feedback.length>800?'…':'')+'</div>':'')+'</div>';
   }
   if(t.status==='failed'&&w.error)s+='<p class="error">'+E(w.error)+'</p>';
-  if(t.result){if(t.mode==='discussion')s+='<div class="tasktext">'+E(t.result)+'</div>';else s+='<details data-detail="'+t.id+'-report"><summary>Итоговый отчёт</summary><div class="tasktext">'+E(t.result)+'</div></details>';}
-  if(Object.keys(metrics).length)s+='<details data-detail="'+t.id+'-metrics"><summary>Метрики · '+E(w.calls||0)+' / '+E(w.config?.max_calls||'—')+' вызовов · '+E(Math.round(w.active_seconds||0))+' / '+E((w.config?.max_minutes||0)*60)+' сек</summary><div class="metrics-list">'+Object.entries(metrics).map(([id,m])=>'<div class="row"><strong>'+E(person(id))+'</strong><span class="hint">'+E(m.calls)+' выз. · '+E(m.input_tokens)+' вход / '+E(m.tokens)+' выход · '+E(Math.round(m.seconds))+' сек</span></div>').join('')+'</div></details>';
-  s+=executionPanel(t,person);
-  if(buttons)s+='<div class="meta">'+buttons+'</div>';
+  if(t.result){if(t.mode!=='workflow')s+='<div class="tasktext">'+E(t.result)+'</div>';else s+='<details data-detail="'+t.id+'-report"><summary>Итоговый отчёт</summary><div class="tasktext">'+E(t.result)+'</div></details>';}
+
   return s+'</div></article>';
 }
 function teamModal(){
@@ -116,22 +232,23 @@ async function chatControl(id,action){
   try{await api('/api/projects/'+state.id+'/chat/'+id+'/'+action,{});await refresh()}catch(e){toast(e.message)}
 }
 async function pollChat(){
-  if(state.tab!=='chat'||!state.id||$('#modal').open||state.chatBusy||!state.chats.some(t=>['queued','running'].includes(t.status)))return;
-  const pid=state.id;
+  if(state.polling||!state.id||state.tab==='system'||state.tab==='trash'||$('#modal').open||$('#preview').open||state.chatBusy)return;
+  state.polling=true;const pid=state.id;
   try{
-    const data=await api('/api/projects/'+pid+'/chat');
-    if(state.id===pid&&state.tab==='chat'&&JSON.stringify(data)!==JSON.stringify(state.chats)){state.chats=data;render()}
-  }catch{}
+    const before=JSON.stringify([state.tasks,state.detail,state.artifacts,state.journal]);
+    await loadProject(pid);
+    if(pid===state.id&&before!==JSON.stringify([state.tasks,state.detail,state.artifacts,state.journal]))render();
+  }catch{}finally{state.polling=false}
 }
-document.addEventListener('input',e=>{if(e.target.id==='chat-prompt')state.chatDraft=e.target.value});
+document.addEventListener('input',e=>{if(e.target.id==='chat-prompt')state.chatDraft=e.target.value;if(e.target.id==='task-search'){state.search=e.target.value;render()}});
 document.addEventListener('change',e=>{if(e.target.id==='chat-mode'){state.chatMode=e.target.value;render()}});
 document.addEventListener('submit',async e=>{
   if(e.target.id!=='chat-form')return;
   e.preventDefault();if(state.chatBusy||!state.chatDraft.trim())return;
   const pid=state.id;state.chatBusy=true;render();
   try{
-    await api('/api/projects/'+pid+'/chat',{mode:state.chatMode,prompt:state.chatDraft});
-    if(state.id===pid){state.chatDraft='';await refresh()}
+    const task=await api('/api/projects/'+pid+'/chat',{mode:state.chatMode,prompt:state.chatDraft});
+    if(state.id===pid){state.selected=task.id;state.detailTab='overview';state.chatDraft='';await refresh()}
   }catch(err){toast(err.message)}finally{state.chatBusy=false;render()}
 });
 function renderSystem(){let h=state.status?.hardware||{},m=localStatus(), gpu=h.gpus?.[0];$('#content').innerHTML='<div class="topline"><div><h1>Система и модели</h1><p class="muted">Локальные ресурсы и совместимость моделей.</p></div><button class="primary" data-act="pull">+ Загрузить модель</button></div><div class="grid"><article class="panel"><div class="muted">Видеокарта</div><h3>'+E(gpu?.name||'NVIDIA GPU не обнаружена')+'</h3><div class="numbers">'+fmt(gpu?.free)+'</div><div class="hint">Свободно из '+fmt(gpu?.total)+'</div></article><article class="panel"><div class="muted">Оперативная память</div><div class="numbers">'+fmt(h.ram_available)+'</div><div class="hint">Доступно из '+fmt(h.ram_total)+'</div></article><article class="panel"><div class="muted">Процессор</div><h3>'+E(h.cpu||'—')+'</h3><div class="hint">Диск: '+fmt(h.disk_free)+' свободно</div></article></div><div class="section-title"><h2>Локальные модели</h2>'+tag(m.online?'Ollama online':'Ollama offline',m.online?'good':'warn')+'</div>'+(!m.online?'<div class="notice">Запустите локальный сервис Ollama (127.0.0.1:'+E(state.status?.ollama_port||11434)+'). Интерфейс работает и без него, но задачи выполнить нельзя.</div>':'')+'<article class="panel tablewrap"><table><thead><tr><th>Модель</th><th>Веса</th><th>Оценка при 16K</th><th>Совместимость</th></tr></thead><tbody>'+m.models.map(x=>{let [c,t,v]=compat(x.size);return '<tr><td>'+E(x.name)+'</td><td>'+fmt(x.size)+'</td><td>'+fmt(v)+'</td><td>'+tag(t,c)+'</td></tr>'}).join('')+(!m.models.length?'<tr><td colspan="4" class="muted">Нет доступных локальных моделей.</td></tr>':'')+'</tbody></table></article><p class="hint">Оценка приблизительная: размер весов + резерв под контекст и служебную память. Реальная загрузка зависит от архитектуры, квантизации и Ollama. Совместимость команды рассчитана для последовательного исполнения, а не суммы всех моделей.</p><div class="section-title"><h2>Запущенные модели</h2></div><article class="panel"><pre class="tasktext">'+E(m.running?.map(x=>x.name+' · VRAM '+fmt(x.size_vram)+' / '+fmt(x.size)).join('\n')||'Нет загруженных моделей')+'</pre></article><div class="section-title"><h2>Исполнитель кода</h2>'+tag(state.status?.runner?.installed?'Bubblewrap установлен':'Недоступен',state.status?.runner?.installed?'good':'warn')+'</div><article class="panel"><p class="hint">'+E(state.status?.runner?.installed?'Python / unittest · изоляция сети и файлов · до 30 секунд. Работоспособность проверяется при запуске.':'Для включения выполните ./install.sh --no-model в папке RootWasp.')+'</p><button class="secondary" data-act="check-runner" '+(state.runnerBusy?'disabled':'')+'>'+(state.runnerBusy?'Проверяем…':'Проверить песочницу')+'</button>'+(state.runnerCheck?'<div class="tasktext">'+tag(state.runnerCheck.status,state.runnerCheck.status==='passed'?'good':'bad')+' '+E(state.runnerCheck.test_count)+' тест(ов)<pre class="logs">'+E(state.runnerCheck.output)+'</pre></div>':'')+'</article>'+updatePanel()}
@@ -177,13 +294,47 @@ async function pollUpdate(){
 function openModal(title,fields,action,submit='Сохранить'){modalAction=action;$('#modal-title').textContent=title;$('#modal-fields').innerHTML=fields;$('#modal-error').textContent='';$('#modal-submit').textContent=submit;$('#modal-submit').disabled=false;$('#modal').showModal()}
 function field(label,name,placeholder='',value=''){return '<label>'+E(label)+'</label><input name="'+name+'" value="'+E(value)+'" placeholder="'+E(placeholder)+'" required>'}
 function area(label,name,placeholder=''){return '<label>'+E(label)+'</label><textarea name="'+name+'" placeholder="'+E(placeholder)+'"></textarea>'}
-function projectModal(){openModal('Новый проект',field('Название','name','RPG Project')+area('Описание','description','Цели и контекст проекта'),async d=>{let r=await api('/api/projects',d);state.id=r.id;state.tab='agents';state.chatDraft='';state.team=null;state.chats=[]})}
+function projectModal(){openModal('Новый проект',field('Название','name','RPG Project')+area('Описание','description','Цели и контекст проекта'),async d=>{let r=await api('/api/projects',d);state.id=r.id;state.selected=null;state.detail=null;state.tab='agents';state.chatDraft='';state.team=null;state.chats=[]})}
 function agentModal(id){if(!current())return;const a=state.agents.find(x=>x.id===id);let models=localStatus().models.map(m=>m.name);if(a&&!models.includes(a.model))models.push(a.model);const saved=a?JSON.parse(a.tools):[];openModal(a?'Настройка агента':'Новый агент',field('Имя','name','Game Developer',a?.name||'')+field('Роль','role','Разработчик Godot',a?.role||'')+(models.length?'<label>Локальная модель</label><select name="model">'+models.map(m=>'<option '+(a?.model===m?'selected':'')+'>'+E(m)+'</option>').join('')+'</select>':field('Тег локальной модели','model','qwen3.5:9b-q4_K_M',a?.model||''))+'<label>Контекст</label><select name="context">'+[4096,8192,16384,32768,65536].map(n=>'<option value="'+n+'" '+(n===(a?.context||16384)?'selected':'')+'>'+n/1024+'K</option>').join('')+'</select><div id="compat" class="hint"></div><label>Инструкции</label><textarea name="prompt" placeholder="Что агент должен делать?">'+E(a?.prompt||'')+'</textarea><label>Инструменты</label>'+[['list','Список файлов проекта'],['read','Чтение файлов проекта'],['write','Запись в управляемый клон'],['execute','Запуск Python и тестов в песочнице'],['delegate','Делегировать другим агентам проекта']].map(([id,l])=>'<label class="check"><input type="checkbox" name="tool" value="'+id+'" '+(saved.includes(id)?'checked':'')+'>'+l+'</label>').join(''),async d=>api('/api/projects/'+state.id+'/agents'+(a?'/'+a.id:''),d));const form=$('#modal-form'), update=()=>{let [c,t,v]=modelInfo(form.elements.model.value,Number(form.elements.context.value));$('#compat').innerHTML=tag(t,c)+' '+(v?'Оценка '+fmt(v):'Сначала загрузите модель')};form.elements.model.addEventListener('change',update);form.elements.context.addEventListener('change',update);update()}
-function taskModal(id){if(!state.agents.length){toast('Сначала создайте агента');return}openModal('Новое поручение','<label>Агент</label><select name="agent_id">'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===id?'selected':'')+'>'+E(a.name)+'</option>').join('')+'</select>'+area('Задача','prompt','Опишите цель и критерии готовности.'),async d=>{await api('/api/projects/'+state.id+'/tasks',d);state.tab='tasks'},'Запустить')}
+function taskModal(id){if(!state.agents.length){toast('Сначала создайте агента');return}openModal('Новое поручение','<label>Агент</label><select name="agent_id">'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===id?'selected':'')+'>'+E(a.name)+'</option>').join('')+'</select>'+area('Задача','prompt','Опишите цель и критерии готовности.'),async d=>{const r=await api('/api/projects/'+state.id+'/tasks',d);state.selected=r.id;state.detailTab='overview';state.tab='tasks';state.archive=false},'Запустить')}
 function repoModal(local){openModal(local?'Подключить локальный Git':'Подключить GitHub',local?field('Путь к локальной копии','path','/home/user/projects/game'):'<p class="hint">Публичный HTTPS-репозиторий. Приватный можно подключить из локальной копии.</p>'+field('URL репозитория','url','https://github.com/owner/repo'),async d=>api('/api/projects/'+state.id+'/repo',{...d,mode:local?'local':'github'}),'Подключить')}
 function pullModal(){openModal('Загрузить локальную модель',field('Тег Ollama','model','qwen3.5:9b-q4_K_M')+'<p class="hint">Загрузка требует интернет-доступа. После загрузки инференс локальный. Операция может занять несколько минут.</p>', d=>api('/api/pull',d),'Загрузить')}
 $('#modal-form').addEventListener('submit',async e=>{e.preventDefault();if(busy)return;busy=true;$('#modal-submit').disabled=true;$('#modal-error').textContent='';const f=new FormData(e.target), d=Object.fromEntries(f);d.tools=f.getAll('tool');try{await modalAction(d);$('#modal').close();await refresh()}catch(e){$('#modal-error').textContent=e.message}finally{busy=false;$('#modal-submit').disabled=false}});
 $('#close-modal').onclick=$('#cancel-modal').onclick=()=>{if(!busy)$('#modal').close()};$('#modal').addEventListener('cancel',e=>{if(busy)e.preventDefault()});
 $('#check-updates').onclick=checkUpdates;$('#new-project').onclick=projectModal;$('#settings').onclick=()=>{state.tab='system';render()};$('#refresh').onclick=()=>refresh().catch(e=>toast(e.message));
-document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.project){state.id=Number(b.dataset.project);state.tab='chat';state.chatDraft='';state.chatMode='workflow';state.team=null;state.chats=[];state.agents=[];state.tasks=[];render();await refresh().catch(e=>toast(e.message))}if(b.dataset.tab){state.tab=b.dataset.tab;render()}if(b.dataset.chatAction){await chatControl(Number(b.dataset.chatId),b.dataset.chatAction);return}if(b.dataset.task)taskModal(Number(b.dataset.task));if(b.dataset.edit)agentModal(Number(b.dataset.edit));if(b.dataset.act)({project:projectModal,agent:agentModal,team:teamModal,task:()=>taskModal(),repo:()=>repoModal(false),local:()=>repoModal(true),pull:pullModal,'check-runner':checkRunner,'check-update':checkUpdates,'apply-update':applyUpdate}[b.dataset.act]||(()=>{}))()});
-refresh().catch(e=>toast(e.message));pollUpdate();setInterval(pollChat,2000);setInterval(()=>{if(updatePending())pollUpdate()},2000);setInterval(()=>{if(state.tab==='tasks'&&state.id&&!$('#modal').open)api('/api/projects/'+state.id+'/tasks').then(t=>{if(JSON.stringify(t)!==JSON.stringify(state.tasks)){state.tasks=t;render()}}).catch(()=>{})},2500);
+async function selectTab(tab){
+  state.tab=tab;state.search='';
+  if(state.id&&tab!=='trash'&&tab!=='system')await loadProject(state.id,true);
+  render();window.scrollTo(0,0);
+}
+async function showArtifact(id){
+  const a=await api('/api/projects/'+state.id+'/artifacts/'+id);
+  $('#preview-title').textContent=a.name;$('#preview-content').textContent=a.content;
+  $('#preview-download').href='/api/projects/'+state.id+'/artifacts/'+id+'/download';$('#preview').showModal();
+}
+async function trashProject(){
+  if(!confirm('Переместить проект «'+current().name+'» в корзину? Все данные и репозиторий сохранятся.'))return;
+  await api('/api/projects/'+state.id+'/trash',{});state.selected=null;state.detail=null;state.id=null;state.tab='trash';await refresh();
+}
+$('#trash-nav').onclick=()=>selectTab('trash').catch(e=>toast(e.message));
+$('#preview-close').onclick=()=>$('#preview').close();
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('button');if(!b)return;
+ try{
+  if(b.dataset.project){state.id=Number(b.dataset.project);state.tab='chat';state.selected=null;state.detail=null;state.detailTab='overview';state.chatDraft='';state.chatMode='workflow';state.team=null;state.agents=[];state.tasks=[];state.archive=false;render();await refresh();window.scrollTo(0,0);return}
+  if(b.dataset.tab){await selectTab(b.dataset.tab);return}
+  if(b.dataset.openTask){state.selected=Number(b.dataset.openTask);state.detailTab=b.dataset.taskTab||'overview';if(!['chat','tasks'].includes(state.tab))state.tab='tasks';await loadProject(state.id);render();document.querySelector('.task-detail')?.scrollIntoView({block:'start'});return}
+  if(b.hasAttribute('data-close-task')){state.selected=null;state.detail=null;if(state.tab==='chat')state.tab='tasks';render();return}
+  if(b.dataset.detailTab){state.detailTab=b.dataset.detailTab;render();return}
+  if(b.dataset.archiveView){state.archive=b.dataset.archiveView==='1';state.selected=null;state.detail=null;render();return}
+  if(b.dataset.archive||b.dataset.unarchive){const id=Number(b.dataset.archive||b.dataset.unarchive);await api('/api/projects/'+state.id+'/tasks/'+id+'/'+(b.dataset.archive?'archive':'unarchive'),{});if(state.selected===id){state.selected=null;state.detail=null}await loadProject(state.id);render();return}
+  if(b.dataset.stopTask){if(confirm('Остановить текущий вызов модели или исполнение кода? Уже сохранённые результаты останутся.')){await api('/api/projects/'+state.id+'/tasks/'+b.dataset.stopTask+'/stop',{});await loadProject(state.id);render()}return}
+  if(b.dataset.purge){const p=state.trash.find(x=>x.id===Number(b.dataset.purge));if(!p)return;openModal('Удалить проект навсегда','<p class="notice">Задачи, агенты, артефакты и журнал будут удалены без возможности восстановления. Git-репозиторий останется на диске.</p><label>Введите точное название '+E(p.name)+'</label><input name="confirmation" required>',async d=>{const r=await api('/api/projects/'+p.id+'/purge',d);if(r.preserved_repo)toast('Репозиторий сохранён: '+r.preserved_repo)},'Удалить навсегда');return}
+  if(b.dataset.restore){await api('/api/projects/'+b.dataset.restore+'/restore',{});await refresh();return}
+  if(b.dataset.artifact){await showArtifact(Number(b.dataset.artifact));return}
+  if(b.dataset.chatAction){await chatControl(Number(b.dataset.chatId),b.dataset.chatAction);return}
+  if(b.dataset.task)taskModal(Number(b.dataset.task));if(b.dataset.edit)agentModal(Number(b.dataset.edit));
+  if(b.dataset.act)await ({project:projectModal,agent:agentModal,team:teamModal,task:()=>taskModal(),repo:()=>repoModal(false),local:()=>repoModal(true),pull:pullModal,'check-runner':checkRunner,'check-update':checkUpdates,'apply-update':applyUpdate,'trash-project':trashProject}[b.dataset.act]||(()=>{}))();
+ }catch(err){toast(err.message)}
+});
+refresh().catch(e=>toast(e.message));pollUpdate();setInterval(pollChat,2000);setInterval(()=>{if(updatePending())pollUpdate()},2000);

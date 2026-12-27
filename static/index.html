@@ -1,10 +1,11 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RootWasp</title><link rel="stylesheet" href="/style.css"></head>
 <body><div class="shell">
-<aside class="sidebar"><div class="brand"><div class="brandmark">W<span>✦</span></div><div>RootWasp<small>LOCAL WORKSPACE</small></div></div>
+<aside class="sidebar"><div class="brand"><div class="brandmark">W<span>✦</span></div><div>RootWasp</div></div>
 <div class="side-label">ПРОЕКТЫ <button id="new-project" class="icon" title="Создать проект">+</button></div><nav id="projects"></nav>
-<div class="bottom"><button class="nav" id="settings">⚙ &nbsp; Система и модели</button><div class="local"><i></i> Только локальный режим</div></div></aside>
+<div class="bottom"><button class="nav" id="settings">⚙ &nbsp; Система и модели</button><button class="nav" id="trash-nav">⌫ &nbsp; Корзина</button><div class="local"><i></i> Только локальный режим</div></div></aside>
 <main><header><div id="crumb">Workspace</div><div class="header-right"><span id="connection" class="tag">Проверка Ollama…</span><button class="secondary" id="check-updates">Check updates</button><button id="refresh" class="icon" title="Обновить">↻</button></div></header>
 <div id="content" class="content"></div></main></div>
 <dialog id="modal"><form id="modal-form"><div class="modal-top"><h2 id="modal-title"></h2><button type="button" class="icon" id="close-modal">×</button></div><div id="modal-fields"></div><div id="modal-error" class="error"></div><div class="modal-actions"><button type="button" class="secondary" id="cancel-modal">Отмена</button><button type="submit" class="primary" id="modal-submit">Сохранить</button></div></form></dialog>
+<dialog id="preview" class="artifact-preview"><div class="modal-top"><h2 id="preview-title"></h2><button class="icon" id="preview-close">×</button></div><pre id="preview-content"></pre><a id="preview-download" class="primary download" download>Скачать файл</a></dialog>
 <div id="toast" role="status"></div><script src="/app.js"></script></body></html>

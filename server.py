@@ -17,6 +17,9 @@ from urllib.parse import urlparse
 import updater
 import workflow
 import runner
+import workspace
+import jobs
+from jobs import TaskStopped
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -51,6 +54,7 @@ def init():
           tool text not null, status text not null, exit_code integer, test_count integer not null,
           output text not null, duration real not null, created real not null)""")
         workflow.init(c)
+        workspace.init(c)
         c.execute("update tasks set status='interrupted' where status in ('running','queued')")
 
 def rows(sql, args=()):
@@ -65,7 +69,27 @@ def one(sql,args=()):
 def execute(sql,args=()):
     with db() as c: return c.execute(sql,args).lastrowid
 
+def check_stop(tid):
+    if one("select stop_requested from tasks where id=?",(tid,))["stop_requested"]:
+        raise TaskStopped("Stopped by user")
+
+def stop_task(pid,tid):
+    with db() as c:
+        c.execute("begin immediate")
+        task=c.execute("select status,mode from tasks where id=? and project_id=?",(tid,pid)).fetchone()
+        if not task or task["status"] not in workspace.ACTIVE:
+            raise ValueError("Task is not active in this project")
+        c.execute("update tasks set stop_requested=1,status=case when status='running' then status else 'cancelled' end where id=?",(tid,))
+    jobs.disconnect(tid)
+    log(tid,"Immediate stop requested","stop")
+    return {"id":tid}
+
+def artifact(tid,key,name,kind,content,agent=None):
+    workspace.artifact(sys.modules[__name__],tid,key,name,kind,content,agent)
+
 def ollama(path, data=None, timeout=10):
+    if path=="/api/chat" and getattr(jobs.LOCAL,"task",None):
+        return jobs.chat(OLLAMA_PORT,data,timeout)
     req=urllib.request.Request(OLLAMA+path, data=None if data is None else json.dumps(data).encode(), headers={"Content-Type":"application/json"})
     try:
         with LOCAL_HTTP.open(req,timeout=timeout) as r:
@@ -142,10 +166,14 @@ def path_for(root, name):
     if not resolved.is_relative_to(root): raise ValueError("Path outside workspace")
     return resolved
 
-def log(tid,msg):
+def log(tid,msg,kind="log",agent=None,source=None,target=None,duration=None):
     with LOCK,db() as c:
-        old=json.loads(c.execute("select logs from tasks where id=?",(tid,)).fetchone()[0])
-        old.append({"time":time.time(),"message":str(msg)[:1000]})
+        task=c.execute("select logs from tasks where id=? and status<>'deleted'",(tid,)).fetchone()
+        if not task: return
+        old=json.loads(task[0])
+        stamp=time.time()
+        old.append({"time":stamp,"message":str(msg)[:1000]})
+        c.execute("insert into workspace_events(task_id,time,kind,message,agent_id,source_id,target_id,duration) values(?,?,?,?,?,?,?,?)",(tid,stamp,kind,str(msg)[:2000],agent,source,target,duration))
         c.execute("update tasks set logs=? where id=?",(json.dumps(old[-150:]),tid))
 
 def schema(name,desc,props,required):
@@ -176,10 +204,17 @@ def execute_code(agent, tid, name, args, permissions, deadline):
     if name=="run_tests" and "read" in permissions:
         root=project_repo(agent["project_id"])
     timeout=30 if deadline is None else min(30,deadline-time.monotonic())
-    result=runner.execute(name,args,root,timeout)
+    check_stop(tid)
+    result=runner.execute(name,args,root,timeout,cancel=lambda: bool(one("select stop_requested from tasks where id=?",(tid,))["stop_requested"]))
     rid=execute("insert into execution_runs(task_id,agent_id,tool,status,exit_code,test_count,output,duration,created) values(?,?,?,?,?,?,?,?,?)",
                 (tid,agent["id"],name,result["status"],result["exit_code"],result["test_count"],result["output"],result["duration"],time.time()))
-    log(tid,f"{agent['name']}: execution #{rid} {result['status']} ({result['duration']} sec)")
+    log(tid,f"{agent['name']}: execution #{rid} {result['status']} ({result['duration']} sec)","execution",agent["id"],duration=result["duration"])
+    artifact(tid,f"execution:{rid}",f"execution-{rid}.txt","execution",result["output"] or result["status"],agent["id"])
+    for field,filename in (("code","solution.py" if name=="run_python_tests" else "main.py"),("tests","test_solution.py")):
+        content=args.get(field)
+        if isinstance(content,str) and 0<len(content.encode())<=runner.MAX_SOURCE:
+            artifact(tid,f"execution:{rid}:{field}",f"execution-{rid}-{filename}","source",content,agent["id"])
+    check_stop(tid)
     return json.dumps({"id":rid,**result},ensure_ascii=False)
 
 def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None):
@@ -196,6 +231,7 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
     # may opt into reasoning via STUDIO_QWEN_THINK=1.
     qwen=bool(re.search(r"(?:^|/)qwen3(?:\.5)?(?::|$)",agent["model"],re.I))
     for attempt,limit in enumerate(limits):
+        check_stop(tid)
         remaining=600 if deadline is None else min(600,deadline-time.monotonic())
         if remaining<=0: raise ValueError("Workflow time limit reached")
         budget[0]-=1
@@ -208,10 +244,14 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
             req["think"]=os.environ.get("STUDIO_QWEN_THINK","0")=="1" and attempt==0
         if meter: meter(agent,{"start":True})
         started=time.monotonic()
+        log(tid,f"{agent['name']}: model started ({agent['model']})","model_start",agent["id"])
         try:
-            response=ollama("/api/chat",req,timeout=remaining)
+            with jobs.context(tid,lambda: check_stop(tid)):
+                response=ollama("/api/chat",req,timeout=remaining)
+            check_stop(tid)
         except Exception:
             if meter: meter(agent,{"seconds":time.monotonic()-started})
+            log(tid,f"{agent['name']}: model interrupted or failed","model_end",agent["id"],duration=time.monotonic()-started)
             raise
         if meter:
             meter(agent,{"seconds":time.monotonic()-started,
@@ -223,7 +263,7 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
         count=response.get("eval_count") or 0
         duration=response.get("eval_duration") or 0
         speed=f", {count/(duration/1e9):.1f} tok/s" if duration and count else ""
-        log(tid,f"{agent['name']}: response {reason}, {count}/{limit} tokens{speed}")
+        log(tid,f"{agent['name']}: response {reason}, {count}/{limit} tokens{speed}","model_end",agent["id"],duration=time.monotonic()-started)
         incomplete=(reason=="length" or response.get("done") is False
                     or (not calls and not answer))
         if not incomplete:
@@ -239,6 +279,7 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
     raise ValueError("Unreachable model response state")
 
 def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, deadline=None, history_enabled=True):
+    check_stop(tid)
     if budget is None: budget=[36]
     if depth>2 or agent["id"] in chain: raise ValueError("Delegation depth or cycle limit")
     if remote_model(agent["model"]): raise ValueError("Cloud models are disabled")
@@ -257,13 +298,15 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
         messages.extend([{"role":"user","content":item["prompt"][:3500]},{"role":"assistant","content":item["result"][:3500]}])
     messages.append({"role":"user","content":prompt})
     for step in range(MAX_STEPS):
+        check_stop(tid)
         log(tid,f"{agent['name']}: model step {step+1} ({agent['model']})")
         msg=chat_step(agent,messages,tools,tid,budget,meter=meter,deadline=deadline)
         calls=msg.get("tool_calls") or []
         if not calls:
             answer=msg.get("content","").strip()
             if not answer: raise ValueError("Model returned no answer")
-            log(tid,f"{agent['name']}: finished")
+            log(tid,f"{agent['name']}: finished","agent_done",agent["id"])
+            if depth: artifact(tid,f"delegation:{time.time_ns()}",f"agent-{agent['id']}-result.md","deliverable",answer,agent["id"])
             return answer
         assistant={"role":"assistant","content":msg.get("content") or "","tool_calls":calls}
         # Preserve provider-supplied thinking only within the model conversation.
@@ -271,6 +314,7 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
         if msg.get("thinking"): assistant["thinking"]=msg["thinking"]
         messages.append(assistant)
         for call in calls[:4]:
+            check_stop(tid)
             fn=call.get("function",{}); name=fn.get("name")
             args=fn.get("arguments",{})
             try:
@@ -282,7 +326,9 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
                     other=next((x for x in available if x["name"]==args["agent"] or str(x["id"])==str(args["agent"])),None)
                     if not other: raise ValueError("Agent does not exist in this project")
                     child=one("select * from agents where id=?",(other["id"],))
+                    log(tid,f"{agent['name']}: handoff to {child['name']}","handoff",source=agent["id"],target=child["id"])
                     answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget,meter=meter,deadline=deadline,history_enabled=history_enabled)
+                    log(tid,f"{child['name']}: returned result to {agent['name']}","handoff",source=child["id"],target=agent["id"])
                 elif name in runner.TOOLS:
                     answer=execute_code(agent,tid,name,args,permissions,deadline)
                 else:
@@ -308,8 +354,10 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
                         if not isinstance(content,str) or len(content)>64000: raise ValueError("File content too large")
                         p.parent.mkdir(parents=True,exist_ok=True)
                         p.write_text(content,encoding="utf-8")
+                        artifact(tid,f"file:{time.time_ns()}:{args['path']}",args["path"],"file",content,agent["id"])
                         answer=f"Wrote {args['path']} ({len(content)} characters)"
                     else: raise ValueError("Unknown tool")
+            except TaskStopped: raise
             except Exception as e:
                 answer="Tool error: "+str(e)
                 log(tid,f"{agent['name']}: {name} failed: {e}")
@@ -317,15 +365,26 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     raise ValueError("Maximum agent steps reached")
 
 def run_task(tid):
+    with db() as c:
+        c.execute("begin immediate")
+        task=c.execute("select * from tasks where id=? and status='queued'",(tid,)).fetchone()
+        if not task: return
+        c.execute("update tasks set status='running' where id=?",(tid,))
     try:
-        task=one("select * from tasks where id=?",(tid,))
-        execute("update tasks set status='running' where id=?",(tid,))
+        log(tid,"Task started","task_start",task["agent_id"])
+        check_stop(tid)
         agent=one("select * from agents where id=? and project_id=?",(task["agent_id"],task["project_id"]))
         answer=run_agent(agent,task["prompt"],tid)
-        execute("update tasks set result=?,status='done' where id=?",(answer,tid))
+        check_stop(tid)
+        artifact(tid,"report","result.md","report",answer,task["agent_id"])
+        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'done' end where id=?",(answer,tid))
+        log(tid,"Task finished","task_end")
+    except TaskStopped:
+        execute("update tasks set status='cancelled' where id=?",(tid,))
+        log(tid,"Task stopped","task_end")
     except Exception as e:
-        log(tid,f"Task failed: {e}")
-        execute("update tasks set result=?,status='failed' where id=?",(str(e),tid))
+        log(tid,f"Task failed: {e}","task_end")
+        execute("update tasks set result=?,status=case when stop_requested=1 then 'cancelled' else 'failed' end where id=?",(str(e),tid))
 
 def clone_repo(pid,url):
     # Only public HTTPS GitHub repositories, no credentials or arbitrary hosts.
@@ -407,7 +466,36 @@ class Handler(BaseHTTPRequestHandler):
                     name=str(data.get("name","")).strip()
                     if not name: raise ValueError("Project name required")
                     self.send_json({"id":execute("insert into projects(name,description) values(?,?)",(name[:100],str(data.get("description",""))[:3000]))},201)
-                else:self.send_json(rows("select * from projects order by id"))
+                else:self.send_json(rows("select * from projects where deleted=0 order by id"))
+                return
+            if path=="/api/trash" and not post:
+                self.send_json(rows("select * from projects where deleted=1 order by id")); return
+            trash_match=re.fullmatch(r"/api/projects/(\d+)/(trash|restore|purge)",path)
+            if post and trash_match:
+                if trash_match[2]=="purge":
+                    self.send_json(workspace.purge(sys.modules[__name__],int(trash_match[1]),data.get("confirmation"))); return
+                self.send_json(workspace.trash(sys.modules[__name__],int(trash_match[1]),trash_match[2]=="trash")); return
+            pid_match=re.match(r"/api/projects/(\d+)(?:/|$)",path)
+            if pid_match: one("select id from projects where id=? and deleted=0",(int(pid_match[1]),))
+            wm=re.fullmatch(r"/api/projects/(\d+)/(workspace|artifacts|journal)",path)
+            if wm and not post:
+                pid=int(wm[1]); api=sys.modules[__name__]
+                self.send_json({"workspace":workspace.list_tasks,"artifacts":workspace.artifacts,"journal":workspace.journal}[wm[2]](api,pid)); return
+            tm=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)(?:/(archive|unarchive|stop))?",path)
+            if tm:
+                pid,tid=map(int,tm.groups()[:2]); action=tm[3]; api=sys.modules[__name__]
+                if not post and not action: self.send_json(workspace.detail(api,pid,tid)); return
+                if post and action=="stop": self.send_json(stop_task(pid,tid)); return
+                if post and action in ("archive","unarchive"):
+                    self.send_json(workspace.archive(api,pid,tid,action=="archive")); return
+            am=re.fullmatch(r"/api/projects/(\d+)/artifacts/(\d+)(/download)?",path)
+            if am and not post:
+                obj=workspace.get_artifact(sys.modules[__name__],int(am[1]),int(am[2]))
+                if am[3]:
+                    name=re.sub(r"[^a-zA-Z0-9._-]","_",pathlib.PurePosixPath(obj["name"]).name) or "artifact.txt"
+                    content=obj["content"].encode()
+                    self.send_response(200); self.send_header("Content-Type","application/octet-stream"); self.send_header("Content-Disposition",f'attachment; filename="{name}"'); self.send_header("Content-Length",str(len(content))); self.send_header("X-Content-Type-Options","nosniff"); self.end_headers(); self.wfile.write(content)
+                else:self.send_json(obj)
                 return
             team_match=re.fullmatch(r"/api/projects/(\d+)/(team|chat)",path)
             if team_match:
@@ -475,5 +563,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=="__main__":
     init()
+    threading.Thread(target=workspace.monitor,args=(sys.modules[__name__],),daemon=True).start()
     print(f"RootWasp: http://127.0.0.1:{PORT}",flush=True)
     ThreadingHTTPServer(("127.0.0.1",PORT),Handler).serve_forever()

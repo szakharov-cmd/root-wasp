@@ -1,0 +1,166 @@
+"""Persistent project workspace: artifacts, task archive, event journal, samples."""
+import json
+import hashlib
+import pathlib
+import re
+import subprocess
+import time
+
+ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
+TERMINAL = ("done", "cancelled", "failed", "needs_review")
+
+def init(c):
+    for table, field in (("projects","deleted"),("tasks","archived"),("tasks","stop_requested")):
+        if field not in {r[1] for r in c.execute(f"pragma table_info({table})")}:
+            c.execute(f"alter table {table} add column {field} integer not null default 0")
+    c.executescript("""
+      create table if not exists workspace_events(
+        id integer primary key, task_id integer not null, time real not null,
+        kind text not null, message text not null, agent_id integer,
+        source_id integer, target_id integer, duration real);
+      create index if not exists workspace_events_task on workspace_events(task_id,id);
+      create table if not exists artifacts(
+        id integer primary key, task_id integer not null, key text not null,
+        name text not null, kind text not null, content text not null, created real not null,
+        agent_id integer, unique(task_id,key));
+      create index if not exists artifacts_task on artifacts(task_id);
+      create table if not exists resource_samples(
+        id integer primary key, task_id integer not null, time real not null,
+        cpu real, ram_used integer, ram_total integer, gpu real, vram_used integer, vram_total integer);
+      create index if not exists resource_samples_task on resource_samples(task_id,id);
+    """)
+    # Recover the retained journal and existing text outputs once, without touching repositories.
+    for t in c.execute("select id,logs,result,agent_id,created from tasks").fetchall():
+        if not c.execute("select 1 from workspace_events where task_id=? limit 1",(t["id"],)).fetchone():
+            for e in json.loads(t["logs"]):
+                c.execute("insert into workspace_events(task_id,time,kind,message) values(?,?,?,?)",(t["id"],e["time"],"log",e["message"]))
+        if t["result"]:
+            store(c,t["id"],"report","result.md","report",t["result"],t["agent_id"],t["created"])
+    for row in c.execute("select task_id,state from team_runs").fetchall():
+        state=json.loads(row["state"])
+        for step in state.get("steps",[]):
+            for i,attempt in enumerate(step.get("attempts",[]),1):
+                if attempt.get("work"):
+                    key=f"step:{step['id']}:{i}"
+                    store(c,row["task_id"],key,step["id"]+f"-attempt-{i}.md","deliverable",attempt["work"],step["agent_id"],None)
+
+def store(c,tid,key,name,kind,content,agent=None,created=None):
+    if not content or not c.execute("select 1 from tasks where id=? and status<>'deleted'",(tid,)).fetchone(): return
+    if key=="report": key += ":"+hashlib.sha256(str(content).encode()).hexdigest()
+    c.execute("insert or ignore into artifacts(task_id,key,name,kind,content,created,agent_id) values(?,?,?,?,?,?,?)",
+              (tid,key,str(name)[:300],kind,str(content),created or time.time(),agent))
+
+def artifact(api,tid,key,name,kind,content,agent=None):
+    with api.db() as c: store(c,tid,key,name,kind,content,agent)
+
+def event(api,tid,message,kind="log",agent=None,source=None,target=None,duration=None):
+    with api.db() as c:
+        c.execute("insert into workspace_events(task_id,time,kind,message,agent_id,source_id,target_id,duration) values(?,?,?,?,?,?,?,?)",
+                  (tid,time.time(),kind,str(message)[:2000],agent,source,target,duration))
+
+def list_tasks(api,pid):
+    return api.rows("""select id,project_id,agent_id,substr(prompt,1,400) prompt,status,mode,created,archived,stop_requested
+                       from tasks where project_id=? and status<>'deleted' order by id desc""",(pid,))
+
+def artifacts(api,pid,tid=None):
+    sql="""select a.id,a.task_id,a.name,a.kind,a.created,a.agent_id,length(cast(a.content as blob)) size
+            from artifacts a join tasks t on t.id=a.task_id where t.project_id=?"""
+    args=(pid,)
+    if tid is not None: sql+=" and a.task_id=?"; args+=(tid,)
+    return api.rows(sql+" order by a.id desc",args)
+
+def get_artifact(api,pid,aid):
+    return api.one("select a.* from artifacts a join tasks t on t.id=a.task_id where t.project_id=? and a.id=?",(pid,aid))
+
+def journal(api,pid,tid=None):
+    sql="""select e.* from workspace_events e join tasks t on t.id=e.task_id where t.project_id=?"""
+    args=(pid,)
+    if tid is not None: sql+=" and t.id=?"; args+=(tid,)
+    return list(reversed(api.rows(sql+" order by e.id desc limit ?",args+(2000 if tid is not None else 300,))))
+
+def detail(api,pid,tid):
+    t=api.one("select * from tasks where id=? and project_id=?",(tid,pid))
+    if t["mode"] in ("workflow","discussion"):
+        state,control=api.workflow.get_run(api,tid)
+        t["workflow"]=api.workflow.public_state(state); t["control"]=control
+    t["executions"]=api.executions(tid)
+    t["events"]=journal(api,pid,tid)
+    t["artifacts"]=artifacts(api,pid,tid)
+    # Recent samples, retained in SQLite for the task; downsample older recordings.
+    samples=api.rows("select * from resource_samples where task_id=? order by id",(tid,))
+    stride=max(1,(len(samples)+239)//240)
+    t["samples"]=samples[::stride]
+    if samples and t["samples"][-1]["id"]!=samples[-1]["id"]: t["samples"].append(samples[-1])
+    return t
+
+def archive(api,pid,tid,archived):
+    with api.db() as c:
+        t=c.execute("select status from tasks where id=? and project_id=?",(tid,pid)).fetchone()
+        if not t: raise ValueError("Task not found in this project")
+        if archived and t["status"] not in TERMINAL: raise ValueError("Stop or finish the task before archiving")
+        c.execute("update tasks set archived=? where id=?",(int(archived),tid))
+    return {"id":tid}
+
+def trash(api,pid,deleted):
+    with api.db() as c:
+        c.execute("begin immediate")
+        if not c.execute("select id from projects where id=? and deleted<>2",(pid,)).fetchone(): raise ValueError("Project not found")
+        if deleted and c.execute("select id from tasks where project_id=? and status in (%s)"%(",".join("?"*len(ACTIVE))),(pid,*ACTIVE)).fetchone():
+            raise ValueError("Finish or cancel active tasks before moving the project to trash")
+        c.execute("update projects set deleted=? where id=?",(int(deleted),pid))
+    return {"id":pid}
+
+def purge(api,pid,confirmation):
+    """Delete local records only. Leave Git checkouts on disk; retain a tombstone ID."""
+    with api.db() as c:
+        c.execute("begin immediate")
+        project=c.execute("select name,deleted,repo from projects where id=?",(pid,)).fetchone()
+        if not project or project["deleted"]!=1 or confirmation!=project["name"]:
+            raise ValueError("Move the project to trash and confirm its exact name")
+        if c.execute("select id from tasks where project_id=? and status in (%s)"%(",".join("?"*len(ACTIVE))),(pid,*ACTIVE)).fetchone():
+            raise ValueError("Active tasks must be stopped before deletion")
+        for table in ("artifacts","workspace_events","resource_samples","execution_runs","team_runs"):
+            c.execute(f"delete from {table} where task_id in (select id from tasks where project_id=?)",(pid,))
+        # Keep IDs reserved so a previously queued worker can never pick up a new task with the same ID.
+        c.execute("update tasks set agent_id=0,prompt='',result='',logs='[]',status='deleted',mode='direct',archived=1,stop_requested=1 where project_id=?",(pid,))
+        c.execute("delete from project_team where project_id=?",(pid,))
+        c.execute("delete from agents where project_id=?",(pid,))
+        c.execute("update projects set name='Deleted project',description='',repo='',deleted=2 where id=?",(pid,))
+    return {"id":pid,"preserved_repo":project["repo"]}
+
+def cpu_ticks():
+    try:
+        cols=list(map(int,pathlib.Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+        return sum(cols),cols[3]+cols[4]
+    except (OSError,ValueError,IndexError): return None
+
+def sample(previous):
+    current=cpu_ticks(); cpu=None
+    if current and previous and current[0]>previous[0]:
+        cpu=round(max(0,min(100,100*(1-(current[1]-previous[1])/(current[0]-previous[0])))),1)
+    ram_used=ram_total=gpu=vram_used=vram_total=None
+    try:
+        mem={k:int(v.split()[0])*1024 for k,v in (line.split(":",1) for line in pathlib.Path("/proc/meminfo").read_text().splitlines())}
+        ram_total=mem["MemTotal"]; ram_used=ram_total-mem["MemAvailable"]
+    except (OSError,ValueError,KeyError): pass
+    try:
+        out=subprocess.check_output(["nvidia-smi","--query-gpu=utilization.gpu,memory.used,memory.total","--format=csv,noheader,nounits"],text=True,timeout=1.5)
+        gpus=[tuple(map(int,line.split(","))) for line in out.strip().splitlines()]
+        if gpus:
+            gpu=max(x[0] for x in gpus); vram_used=sum(x[1] for x in gpus)*1048576; vram_total=sum(x[2] for x in gpus)*1048576
+    except (OSError,ValueError,subprocess.SubprocessError): pass
+    return current,(cpu,ram_used,ram_total,gpu,vram_used,vram_total)
+
+def monitor(api):
+    previous=cpu_ticks()
+    while True:
+        time.sleep(2)
+        try:
+            active=api.rows("select id from tasks where status='running'")
+            if not active: previous=cpu_ticks(); continue
+            previous,values=sample(previous)
+            with api.db() as c:
+                for t in active:
+                    c.execute("""insert into resource_samples(task_id,time,cpu,ram_used,ram_total,gpu,vram_used,vram_total)
+                                 select id,?,?,?,?,?,?,? from tasks where id=? and status='running'""",(time.time(),*values,t["id"]))
+        except Exception as e: print("Resource monitor:",e,flush=True)
