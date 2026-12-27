@@ -5,6 +5,8 @@ import shutil
 import sys
 import game
 import runner
+import repositories
+import components
 
 CAPABILITIES = {
     "python": {"label":"Python", "description":"Sandboxed Python and unittest execution", "permission":"execute"},
@@ -64,6 +66,7 @@ def validate_gates(config,team):
 
 def update(api,pid,data):
     config=normalize(data)
+    if components.busy(api,pid):raise ValueError("Wait until component installation finishes")
     game.require_idle(api,pid)
     with api.db() as c:
         c.execute("begin immediate")
@@ -81,7 +84,7 @@ def status(api,pid):
     adapters={}
     for cap in config["capabilities"]:
         if cap=="python":adapters[cap]={"installed":True,"version":sys.version.split()[0],"sandbox":runner.status()["installed"]}
-        elif cap=="godot":adapters[cap]=game.status(api.ROOT)
+        elif cap=="godot":adapters[cap]=components.status(api,pid)
         elif cap=="design":
             adapters[cap]={"editors":[{"name":name,"path":shutil.which(cmd)} for name,cmd in (("Inkscape","inkscape"),("Krita","krita"),("Blender","blender"),("GIMP","gimp"))],"manual":True}
     return {"environment":config,"adapters":adapters}
@@ -104,7 +107,7 @@ def init_workspace(api,pid):
     game.require_idle(api,pid)
     p=api.one("select * from projects where id=?",(pid,))
     if p["repo"]:raise ValueError("A repository is already attached")
-    dest=api.DATA/"repos"/str(pid)
+    dest=repositories.allocate(api,pid)
     if dest.parent.is_symlink():raise ValueError("Managed directory must not be a symlink")
     dest.mkdir()
     try:
@@ -120,7 +123,7 @@ def init_workspace(api,pid):
 def adopt(api,pid):
     game.require_idle(api,pid)
     src=api.project_repo(pid)
-    dest=api.DATA/"repos"/str(pid)
+    dest=repositories.allocate(api,pid)
     if src==dest.resolve() or dest.exists():raise ValueError("A managed checkout already exists")
     if dest.parent.is_symlink():raise ValueError("Managed directory must not be a symlink")
     dest.mkdir()

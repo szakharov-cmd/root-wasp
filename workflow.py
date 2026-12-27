@@ -311,7 +311,7 @@ def run(api,tid):
         if "environment" in state and state["environment"]!=env:raise ValueError("Project environment changed; create a new task")
         if task["mode"]=="workflow":project_env.validate_gates(env,cfg)
         if task["mode"]=="discussion":
-            result=text_agent(leader,task["prompt"],("read","list"),history=True)
+            result=text_agent(leader,task["prompt"],("read","list","research"),history=True)
             state["phase"]="done"; save("done",result); return
         allowed={int(k):v for k,v in agents.items() if int(k) not in (cfg["leader_id"],cfg["reviewer_id"])}
         if cfg.get("require_godot"):
@@ -378,7 +378,7 @@ def run(api,tid):
                     sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
                     if cfg.get("require_godot"):prompt+="\nImplement the actual Godot project files using write_file. Inspect existing files first; keep the project runnable. Use godot_check after changes. Return a concise list of changed paths and limitations."
-                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute","godot"))
+                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute","godot","research"))
                     step["status"]="reviewing"; save()
                     api.artifact(tid,f"step:{step['id']}:{len(attempts)}",step["id"]+f"-attempt-{len(attempts)}.md","deliverable",current["work"],step["agent_id"])
                 boundary()

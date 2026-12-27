@@ -14,7 +14,17 @@ def init(c):
     for table, field in (("projects","deleted"),("tasks","archived"),("tasks","stop_requested")):
         if field not in {r[1] for r in c.execute(f"pragma table_info({table})")}:
             c.execute(f"alter table {table} add column {field} integer not null default 0")
+    if "repo_name" not in {r[1] for r in c.execute("pragma table_info(projects)")}:
+        c.execute("alter table projects add column repo_name text not null default ''")
+    if "project_number" not in {r[1] for r in c.execute("pragma table_info(tasks)")}:
+        c.execute("alter table tasks add column project_number integer")
+        c.execute("update tasks set project_number=(select count(*) from tasks t2 where t2.project_id=tasks.project_id and t2.id<=tasks.id)")
     c.executescript("""
+      create unique index if not exists task_project_number on tasks(project_id,project_number);
+      create trigger if not exists task_number after insert on tasks when new.project_number is null
+      begin
+        update tasks set project_number=(select coalesce(max(project_number),0)+1 from tasks where project_id=new.project_id) where id=new.id;
+      end;
       create table if not exists workspace_events(
         id integer primary key, task_id integer not null, time real not null,
         kind text not null, message text not null, agent_id integer,
@@ -60,11 +70,11 @@ def event(api,tid,message,kind="log",agent=None,source=None,target=None,duration
                   (tid,time.time(),kind,str(message)[:2000],agent,source,target,duration))
 
 def list_tasks(api,pid):
-    return api.rows("""select id,project_id,agent_id,substr(prompt,1,400) prompt,status,mode,created,archived,stop_requested
+    return api.rows("""select id,project_id,project_number,agent_id,substr(prompt,1,400) prompt,status,mode,created,archived,stop_requested
                        from tasks where project_id=? and status<>'deleted' order by id desc""",(pid,))
 
 def artifacts(api,pid,tid=None):
-    sql="""select a.id,a.task_id,a.name,a.kind,a.created,a.agent_id,length(cast(a.content as blob)) size
+    sql="""select a.id,a.task_id,t.project_number,a.name,a.kind,a.created,a.agent_id,length(cast(a.content as blob)) size
             from artifacts a join tasks t on t.id=a.task_id where t.project_id=?"""
     args=(pid,)
     if tid is not None: sql+=" and a.task_id=?"; args+=(tid,)
@@ -74,7 +84,7 @@ def get_artifact(api,pid,aid):
     return api.one("select a.* from artifacts a join tasks t on t.id=a.task_id where t.project_id=? and a.id=?",(pid,aid))
 
 def journal(api,pid,tid=None):
-    sql="""select e.* from workspace_events e join tasks t on t.id=e.task_id where t.project_id=?"""
+    sql="""select e.*,t.project_number from workspace_events e join tasks t on t.id=e.task_id where t.project_id=?"""
     args=(pid,)
     if tid is not None: sql+=" and t.id=?"; args+=(tid,)
     return list(reversed(api.rows(sql+" order by e.id desc limit ?",args+(2000 if tid is not None else 300,))))
@@ -111,8 +121,8 @@ def trash(api,pid,deleted):
         c.execute("update projects set deleted=? where id=?",(int(deleted),pid))
     return {"id":pid}
 
-def purge(api,pid,confirmation):
-    """Delete local records only. Leave Git checkouts on disk; retain a tombstone ID."""
+def purge(api,pid,confirmation,delete_repo=False):
+    """Delete records and optionally the RootWasp-owned checkout, never an external original."""
     with api.db() as c:
         c.execute("begin immediate")
         project=c.execute("select name,deleted,repo from projects where id=?",(pid,)).fetchone()
@@ -127,14 +137,26 @@ def purge(api,pid,confirmation):
         if c.execute("select 1 from sqlite_master where type='table' and name='game_builds'").fetchone():c.execute("delete from game_builds where project_id=?",(pid,))
         c.execute("delete from project_team where project_id=?",(pid,))
         c.execute("delete from agents where project_id=?",(pid,))
-        c.execute("update projects set name='Deleted project',description='',repo='',deleted=2 where id=?",(pid,))
+        c.execute("update projects set name='Deleted project',description='',repo='',repo_name='',components='{}',deleted=2 where id=?",(pid,))
+    import repositories
+    repo=project["repo"];preserved_repo=repo
+    if delete_repo and repo and repositories.is_managed(api,pid,pathlib.Path(repo)):
+        try:
+            shutil.rmtree(repo)
+            preserved_repo=""
+            parent=repositories.parent(api,pid)
+            if parent.exists() and not any(parent.iterdir()):parent.rmdir()
+        except OSError:pass
+    import components
+    private=components.directory(api,pid)
+    if private.is_dir() and not components.busy(api,pid):shutil.rmtree(private,ignore_errors=True)
     builds=api.DATA/"builds"/str(pid)
     preserved=""
     try:
         if builds.is_dir() and not builds.is_symlink() and not builds.parent.is_symlink():shutil.rmtree(builds)
         elif builds.exists() or builds.is_symlink():preserved=str(builds)
     except OSError:preserved=str(builds)
-    return {"id":pid,"preserved_repo":project["repo"],"preserved_builds":preserved}
+    return {"id":pid,"preserved_repo":preserved_repo,"preserved_builds":preserved}
 
 def cpu_ticks():
     try:

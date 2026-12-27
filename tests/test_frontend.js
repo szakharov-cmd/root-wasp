@@ -44,3 +44,14 @@ vm.runInContext("state.projects[0].environment={profile:'custom',capabilities:['
 assert.match(node('#projects').innerHTML,/data-tab="game"/);
 assert.match(node('#content').innerHTML,/main.py/);
 assert.match(node('#content').innerHTML,/files\/download/);
+vm.runInContext("state.projects[0].environment={profile:'godot',capabilities:['godot']};state.projects[0].repo='/tmp/Game';state.projects[0].repo_managed=true;state.tab='environment';state.envInfo={adapters:{godot:{installed:true,version:'4.5',candidates:[],can_install:true}}};state.scan={environment:{profile:'godot',capabilities:['godot']},evidence:[{component:'godot',file:'project.godot'}],godot_at_root:true};render()",context);
+assert.match(node('#content').innerHTML,/data-act="godot-global"/);
+assert.match(node('#content').innerHTML,/data-act="godot-install"/);
+assert.match(node('#content').innerHTML,/project.godot/);
+vm.runInContext("state.tab='repo';render()",context);
+assert.match(node('#content').innerHTML,/data-act="repo-rename"/);
+assert.match(node('#content').innerHTML,/repository\/archive/);
+vm.runInContext("state.tab='tasks';state.archive=false;state.selected=1;state.detailTab='timeline';state.detail={...state.tasks[0],project_number:7,events:[{id:1,kind:'handoff',source_id:1,target_id:2,time:2,message:'Assigned'},{id:2,kind:'model_start',agent_id:2,time:3,message:'Started'}]};render()",context);
+assert.match(node('#content').innerHTML,/Задача #7/);
+assert.match(node('#content').innerHTML,/flow-edge-live/);
+assert.match(node('#content').innerHTML,/flow-active/);

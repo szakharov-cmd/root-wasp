@@ -14,6 +14,8 @@ import time
 import uuid
 import zipfile
 import runner
+import repositories
+import components
 
 TOOLS=("godot_check","godot_test")
 MAX_ASSET=8*1024**2
@@ -55,14 +57,10 @@ func _draw() -> void:
     draw_string(ThemeDB.fallback_font, Vector2(22, 32), "RootWasp / Arrow keys to move", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color("#d9e3dd"))
 '''
 def engine(root):
-    for candidate in (root/".rootwasp/godot/godot",shutil.which("godot4"),shutil.which("godot")):
-        if not candidate: continue
-        p=pathlib.Path(candidate).resolve()
-        if not p.is_file() or not os.access(p,os.X_OK): continue
-        try:
-            v=subprocess.check_output([str(p),"--version"],text=True,timeout=4,stderr=subprocess.DEVNULL).strip()
-            if re.match(r"^4\.",v): return p,v
-        except (OSError,subprocess.SubprocessError): continue
+    # Fast path: stop at the first valid native binary.
+    for candidate in components.candidates(root):
+        item=components.probe(candidate)
+        if item:return pathlib.Path(item["path"]),item["version"]
     return None,None
 
 def status(root):
@@ -71,8 +69,8 @@ def status(root):
 
 def managed(api,pid):
     root=api.project_repo(pid)
-    expected=api.DATA/"repos"/str(pid)
-    if root!=expected.resolve() or expected.is_symlink() or expected.parent.is_symlink(): raise ValueError("Create or import a managed project to edit files")
+    stored=api.one("select repo from projects where id=?",(pid,))["repo"]
+    if not repositories.is_managed(api,pid,pathlib.Path(stored)) or root!=pathlib.Path(stored): raise ValueError("Create or import a managed project to edit files")
     return root
 
 def require_idle(api,pid):
@@ -92,7 +90,7 @@ def init_project(api,pid,extra=None):
     require_idle(api,pid)
     p=api.one("select * from projects where id=?",(pid,))
     if p["repo"]: raise ValueError("A repository is already attached; use it or create a separate project")
-    dest=api.DATA/"repos"/str(pid)
+    dest=repositories.allocate(api,pid)
     if dest.exists(): raise ValueError("Managed directory already exists")
     dest.mkdir()
     try:
@@ -113,7 +111,7 @@ def init_project(api,pid,extra=None):
 def adopt(api,pid):
     require_idle(api,pid)
     src=game_root(api.project_repo(pid))
-    dest=api.DATA/"repos"/str(pid)
+    dest=repositories.allocate(api,pid)
     if src==dest.resolve() or dest.exists():raise ValueError("A managed checkout already exists")
     dest.mkdir()
     try:
@@ -194,13 +192,13 @@ def save_file(api,pid,data,upload=False):
     return {"path":str(p.relative_to(root)),"sha":hashlib.sha256(raw).hexdigest()}
 
 def info(api,pid,include_engine=True):
-    engine_info=status(api.ROOT) if include_engine else None
+    engine_info=components.status(api,pid) if include_engine else None
     p=api.one("select repo from projects where id=?",(pid,))
     if not p["repo"]:return {"connected":False,"godot":False,"managed":False,"files":[],"changes":"","commits":"","engine":engine_info}
     root=api.project_repo(pid)
     try: changes=git(root,"status","--short");commits=git(root,"log","-8","--oneline")
     except ValueError: changes="";commits=""
-    return {"connected":True,"godot":(root/"project.godot").is_file(),"managed":root==(api.DATA/"repos"/str(pid)).resolve(),
+    return {"connected":True,"godot":(root/"project.godot").is_file(),"managed":repositories.is_managed(api,pid,pathlib.Path(p["repo"])),
             "path":str(root),"files":files(root),"changes":changes[:12000],"commits":commits[:4000],"engine":engine_info}
 
 def checkpoint(api,pid,message):
@@ -266,12 +264,12 @@ def command(bwrap,engine_path,source,scripts,output,mode):
     cmd=cmd[:-1] if cmd[-1]=="-B" else cmd
     return cmd+["-I","-B","/runner/entry.py",mode]
 
-def execute(app_root,root,mode,args,timeout=120,cancel=None,pack_path=None):
+def execute(app_root,root,mode,args,timeout=120,cancel=None,pack_path=None,selected_engine=None):
     start=time.monotonic();result={"tool":mode,"status":"error","exit_code":None,"test_count":0,"output":""}
     try:
         bwrap=shutil.which("bwrap")
         if not bwrap:raise ValueError("Bubblewrap unavailable; no host fallback")
-        binary,version=engine(app_root)
+        binary,version=selected_engine if selected_engine is not None else engine(app_root)
         if not binary:raise ValueError("Godot 4 is unavailable. Install it first.")
         game_root(root)
         if mode not in (*TOOLS,"godot_build"):raise ValueError("Invalid Godot operation")

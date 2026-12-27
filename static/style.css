@@ -130,3 +130,31 @@ dialog::backdrop{background:#20261d40;backdrop-filter:blur(2px)}
 @media(prefers-reduced-motion:reduce){.timeline-segment.live{animation:none}}
 .live-strip{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12px;color:#59745b;background:#f1f4ef;padding:8px 11px;border-radius:6px;margin:9px 0 0;font-variant-numeric:tabular-nums}.live-dot{width:7px;height:7px;border-radius:50%;background:#608c62;box-shadow:0 0 0 3px #608c621a}.live-strip .inline-link{margin-left:auto}
 .game-actions{margin-top:10px}.game-actions .repo-path{margin:8px 0 0;font-size:12px}.game-files{max-height:430px;overflow:auto}.game-files .task-link:disabled{opacity:1;cursor:default}.code-editor{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.55;min-height:320px;white-space:pre;overflow:auto;tab-size:4}.game-actions pre{overflow:auto}dialog:has(.code-editor){width:min(900px,calc(100% - 24px))}
+
+/* Live workflow graph: movement is tied to recorded handoffs and model_start. */
+.flow-panel{margin-bottom:14px}
+.flow-stack{display:grid;gap:12px;margin-top:18px}
+.flow-step{border:1px solid var(--line);border-radius:8px;padding:12px;background:var(--bg)}
+.flow-step time{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.flow-transfer{display:grid;grid-template-columns:minmax(0,1fr) minmax(38px,80px) minmax(0,1fr);align-items:center;gap:10px;margin:9px 0}
+.flow-node{display:flex;align-items:center;gap:9px;border:1px solid var(--line);padding:10px;border-radius:8px;background:var(--panel);min-width:0}
+.flow-node strong,.flow-node small{display:block;overflow-wrap:anywhere}
+.flow-node small{font-size:11px;color:var(--muted)}
+.flow-avatar{display:grid;place-items:center;flex:none;width:30px;height:30px;background:var(--bg);border-radius:6px;font-size:11px;font-weight:650}
+.flow-active{border-color:#4f9d78;box-shadow:0 0 0 2px #4f9d7820}
+.flow-pulse{width:8px;height:8px;border-radius:50%;background:#4f9d78;margin-left:auto;flex:none;animation:flowpulse 1.5s ease-in-out infinite}
+.flow-edge{height:20px;position:relative;display:grid;align-items:center}
+.flow-edge:after{content:"";position:absolute;right:0;top:5px;border-right:2px solid #8b948b;border-top:2px solid #8b948b;width:8px;height:8px;transform:rotate(45deg)}
+.flow-edge span{height:2px;background:#a2aa9e}
+.flow-edge i{display:none;position:absolute;left:0;top:6px;width:8px;height:8px;background:#4f9d78;border-radius:50%}
+.flow-edge-live span{background:#4f9d78}.flow-edge-live i{display:block;animation:flowtravel 1.4s linear infinite}
+.flow-step p{color:var(--muted);font-size:12px;margin:0}
+.flow-single{margin-top:14px;max-width:330px}
+.component-progress{height:6px;background:var(--line);border-radius:6px;overflow:hidden;margin:12px 0}
+.component-loading{height:100%;width:35%;background:#4f9d78;animation:componentprogress 1.7s ease-in-out infinite}
+.component-card{margin-top:12px}
+@keyframes flowtravel{from{left:0}to{left:calc(100% - 8px)}}
+@keyframes flowpulse{50%{box-shadow:0 0 0 6px #4f9d7825}}
+@keyframes componentprogress{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+@media(prefers-reduced-motion:reduce){.flow-pulse,.flow-edge-live i,.component-loading{animation:none}}
+@media(max-width:600px){.flow-transfer{grid-template-columns:minmax(0,1fr) 25px minmax(0,1fr);gap:5px}.flow-node{padding:7px;gap:5px}.flow-avatar{display:none}}

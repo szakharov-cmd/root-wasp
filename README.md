@@ -114,7 +114,7 @@ Ollama на 127.0.0.1:11434; самостоятельно задайте `OLLAMA
 
 - Создайте проект, затем агентов. Каждый агент имеет локальную модель, контекст, роль, инструкции и разрешения.
 - Публичные HTTPS-репозитории GitHub можно клонировать прямо из интерфейса. Приватный репозиторий предварительно скачайте своими средствами, затем подключите путь к уже существующей копии (только чтение).
-- Управляемые клоны допускают запись только для агента с разрешением write. Не включайте write для незнакомого кода. Просматривайте изменения вручную: `git -C data/repos/ID diff`. Автоматического push нет.
+- Управляемые клоны допускают запись только для агента с разрешением write. Не включайте write для незнакомого кода. Просматривайте изменения вручную: `git -C data/repos/ID/PROJECT-NAME diff`. Автоматического push нет.
 - Назначьте Producer с инструментом delegate, Developer с list/read/write и QA с list/read. Producer может фактически вызвать другого агента, если модель поддерживает tool calling. В журнале видны отдельные вызовы.
 - Ограничены глубина делегирования, число вызовов и размер файлов; очередь выполняет 1 верхнеуровневую задачу одновременно. История поручений хранится в SQLite. При перезапуске незаконченные задачи помечаются interrupted, не возобновляются автоматически.
 - На странице «Система и модели» отображаются NVIDIA GPU (nvidia-smi), Linux RAM, CPU и модели Ollama. Совместимость приблизительная. Команда оценивается по самому тяжёлому последовательному запросу, а не сумме весов. Фактическое распределение проверьте через `ollama ps`.
@@ -247,9 +247,9 @@ QA должен вызвать тестовый инструмент; обычн
   записанные файлы. Отмена инференса зависит от реакции Ollama на отключение;
   между инструментами проверяется флаг остановки.
 - **Корзина:** проект можно восстановить или окончательно удалить записи
-  RootWasp с подтверждением названия. Подключённые Git-репозитории, включая
-  управляемый клон, намеренно сохраняются на диске. Перед удалением активные
-  задачи нужно завершить или остановить. Внешние файлы не удаляются.
+  RootWasp с подтверждением названия. При окончательном удалении через UI
+  управляемая копия удаляется; перед этим можно скачать ZIP. Перед удалением
+  активные задачи нужно завершить или остановить. Внешние файлы не удаляются.
 
 Данные, артефакты, события, история измерений хранятся в
 `data/studio.db`. Обновление через Check updates выполняет миграцию автоматически.
@@ -359,3 +359,49 @@ Extension points: `project_env.py` registers profiles and capability metadata,
 Adding a new executable capability requires an explicit backend adapter,
 permission checks and an isolated runner; arbitrary shell commands are not
 accepted as environment definitions.
+
+## Project management and component setup
+
+- Task numbers start at 1 per project. Existing tasks are numbered by their
+  original insertion order during migration; internal global IDs remain stable.
+- **Настроить проект** edits the name and description. New managed workspaces
+  are stored in `data/repos/<project-id>/<project-name>`; project names are
+  converted to safe folder names. In **Репозиторий** rename the local checkout
+  (including migrating a legacy ID-only directory), open it in the local
+  graphical file manager via `xdg-open`, or download an archive. Renaming a
+  local folder does not rename a remote GitHub repository.
+- Provide the path to an existing project in the new-project dialog, or use
+  **Импорт папки** in an empty project. A managed snapshot is created (512 MiB,
+  12,000 regular files; protected names and links excluded), with a new Git
+  history; the source stays unchanged. To retain Git history, connect/import
+  through GitHub (shallow clone) or retain your original Git checkout.
+  The scan checks up to 3,000 files, depth 3, and suggests known capabilities
+  from Godot/Python/design markers; Node.js, Rust, Unity and Unreal markers
+  are reported as unsupported adapters. No project code or manifests execute
+  during scan. Apply the suggested capabilities in **Окружение**.
+- Godot is discovered in PATH and common native install locations (including
+  ordinary user and Steam directories). Choose a trusted global executable
+  or enter its absolute path. Flatpak/AppImage cannot be mounted as native
+  binaries into the existing sandbox; use a native Godot 4 executable or
+  **Установить для проекта**. The private download runs in the background,
+  verifies the pinned 4.5.1 SHA-256, and stores the native binary under
+  `data/components/<project-id>`, outside the Git tree. x86-64 only.
+  It does not modify the global installation, reinstall Ollama or use sudo.
+  Python dependencies and design editor installation are not yet automated.
+- Trash is reversible; final deletion in the UI removes the managed checkout
+  and project-private components, but never deletes external source folders
+  or remote GitHub repositories. Before deletion, use **Архив репозитория**:
+  ZIP includes regular working files and regular Git metadata/history,
+  excluding protected names, generated caches and symlinks (2 GiB and 50,000
+  file limit). Sensitive material can still be present in Git history, so
+  keep the archive private. This archive is not a full database/agent backup.
+- Enable **Интернет-ресерч** for an individual agent if desired. It can search
+  DuckDuckGo and read public HTTPS text pages, storing returned source evidence
+  as task artifacts. No credentials, uploads, private IP destinations or
+  arbitrary commands; redirects are checked and HTTPS connections pinned to
+  public resolved IPs. Search queries and URLs are sent externally. Do not send
+  confidential project information. Some sites may block automated searches.
+  Code/engine sandboxes remain offline.
+- **Таймлайн** shows an animated flow of actual recorded handoffs (last 24),
+  active agents, and the original duration chart and handoff history. Reduced
+  motion preferences disable animation.
