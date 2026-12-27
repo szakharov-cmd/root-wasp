@@ -15,6 +15,8 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 import updater
+import workflow
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DATA = pathlib.Path(os.environ.get("STUDIO_DATA", ROOT / "data")).resolve()
@@ -43,6 +45,7 @@ def init():
         create table if not exists agents(id integer primary key, project_id integer not null, name text not null, role text not null, model text not null, prompt text not null, tools text not null default '[]', context integer not null default 16384);
         create table if not exists tasks(id integer primary key, project_id integer not null, agent_id integer not null, prompt text not null, status text not null default 'queued', result text not null default '', logs text not null default '[]', created real not null);
         """)
+        workflow.init(c)
         c.execute("update tasks set status='interrupted' where status in ('running','queued')")
 
 def rows(sql, args=()):
@@ -151,7 +154,7 @@ TOOLS={
     "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
 }
 
-def chat_step(agent, messages, tools, tid, budget):
+def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None):
     """Retry incomplete model turns without redoing completed tool calls."""
     context=agent["context"]
     initial=min(4096,max(1024,context//4))
@@ -162,14 +165,26 @@ def chat_step(agent, messages, tools, tid, budget):
     # may opt into reasoning via STUDIO_QWEN_THINK=1.
     qwen=bool(re.search(r"(?:^|/)qwen3(?:\.5)?(?::|$)",agent["model"],re.I))
     for attempt,limit in enumerate(limits):
+        remaining=600 if deadline is None else min(600,deadline-time.monotonic())
+        if remaining<=0: raise ValueError("Workflow time limit reached")
         budget[0]-=1
         if budget[0]<0: raise ValueError("Task-wide model call budget exhausted")
         req={"model":agent["model"],"messages":messages,"stream":False,
              "options":{"num_ctx":context,"num_predict":limit}}
         if tools: req["tools"]=tools
+        if output_format is not None: req["format"]=output_format
         if qwen:
             req["think"]=os.environ.get("STUDIO_QWEN_THINK","0")=="1" and attempt==0
-        response=ollama("/api/chat",req,timeout=600)
+        if meter: meter(agent,{"start":True})
+        started=time.monotonic()
+        try:
+            response=ollama("/api/chat",req,timeout=remaining)
+        except Exception:
+            if meter: meter(agent,{"seconds":time.monotonic()-started})
+            raise
+        if meter:
+            meter(agent,{"seconds":time.monotonic()-started,
+                         "eval_count":response.get("eval_count"),"prompt_eval_count":response.get("prompt_eval_count")})
         msg=response.get("message") or {}
         calls=msg.get("tool_calls") or []
         answer=(msg.get("content") or "").strip()
@@ -192,7 +207,7 @@ def chat_step(agent, messages, tools, tid, budget):
             "Try a more focused task or a larger context.")
     raise ValueError("Unreachable model response state")
 
-def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
+def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, deadline=None, history_enabled=True):
     if budget is None: budget=[36]
     if depth>2 or agent["id"] in chain: raise ValueError("Delegation depth or cycle limit")
     if remote_model(agent["model"]): raise ValueError("Cloud models are disabled")
@@ -203,14 +218,14 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
     permissions=json.loads(agent["tools"])
     tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
     system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
-    history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid))
+    history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid)) if history_enabled else []
     messages=[{"role":"system","content":system}]
     for item in reversed(history):
         messages.extend([{"role":"user","content":item["prompt"][:3500]},{"role":"assistant","content":item["result"][:3500]}])
     messages.append({"role":"user","content":prompt})
     for step in range(MAX_STEPS):
         log(tid,f"{agent['name']}: model step {step+1} ({agent['model']})")
-        msg=chat_step(agent,messages,tools,tid,budget)
+        msg=chat_step(agent,messages,tools,tid,budget,meter=meter,deadline=deadline)
         calls=msg.get("tool_calls") or []
         if not calls:
             answer=msg.get("content","").strip()
@@ -234,7 +249,7 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
                     other=next((x for x in available if x["name"]==args["agent"] or str(x["id"])==str(args["agent"])),None)
                     if not other: raise ValueError("Agent does not exist in this project")
                     child=one("select * from agents where id=?",(other["id"],))
-                    answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget)
+                    answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget,meter=meter,deadline=deadline,history_enabled=history_enabled)
                 else:
                     root=project_repo(agent["project_id"])
                     if name=="list_files":
@@ -352,6 +367,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"id":execute("insert into projects(name,description) values(?,?)",(name[:100],str(data.get("description",""))[:3000]))},201)
                 else:self.send_json(rows("select * from projects order by id"))
                 return
+            team_match=re.fullmatch(r"/api/projects/(\d+)/(team|chat)",path)
+            if team_match:
+                pid=int(team_match[1]); what=team_match[2]
+                one("select id from projects where id=?",(pid,))
+                api=sys.modules[__name__]
+                if what=="team":
+                    self.send_json(workflow.save_team(api,pid,data) if post else workflow.team(api,pid)); return
+                if post:self.send_json(workflow.create(api,pid,data),201)
+                else:self.send_json(workflow.chats(api,pid))
+                return
+            control_match=re.fullmatch(r"/api/projects/(\d+)/chat/(\d+)/(approve|pause|resume|cancel)",path)
+            if post and control_match:
+                pid,tid=map(int,control_match.groups()[:2])
+                self.send_json(workflow.control(sys.modules[__name__],pid,tid,control_match[3])); return
             match=re.fullmatch(r"/api/projects/(\d+)/(agents|tasks|repo)",path)
             if match:
                 pid=int(match[1]); what=match[2]; one("select id from projects where id=?",(pid,))
@@ -368,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
                         POOL.submit(run_task,tid); self.send_json({"id":tid},201)
                     else:self.send_json(rows("select * from tasks where project_id=? order by id desc",(pid,)))
                 elif what=="repo" and post:
+                    if rows("select id from tasks where project_id=? and (status in ('queued','running') or (mode='workflow' and status in ('waiting_approval','paused','interrupted')))",(pid,)):
+                        raise ValueError("Finish or cancel active workflows before changing the project repository")
                     if data.get("mode")=="local":
                         p=pathlib.Path(str(data.get("path",""))).expanduser().resolve()
                         if not (p/".git").exists(): raise ValueError("Choose a local Git checkout")
@@ -380,8 +411,8 @@ class Handler(BaseHTTPRequestHandler):
             if post and edit:
                 pid,aid=map(int,edit.groups())
                 one("select id from agents where project_id=? and id=?",(pid,aid))
-                if rows("select id from tasks where project_id=? and status in ('queued','running')",(pid,)):
-                    raise ValueError("Wait for active project tasks before editing agents")
+                if rows("select id from tasks where project_id=? and (status in ('queued','running') or (mode in ('workflow','discussion') and status in ('waiting_approval','paused','interrupted')))",(pid,)):
+                    raise ValueError("Finish or cancel active project workflows before editing agents")
                 execute("update agents set name=?,role=?,model=?,prompt=?,tools=?,context=? where id=? and project_id=?",(*agent_data(data),aid,pid))
                 self.send_json({"id":aid}); return
             if post and path=="/api/pull":
