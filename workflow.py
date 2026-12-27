@@ -3,6 +3,8 @@ import json
 import re
 import time
 import project_env
+import adapter_registry as registry
+import attachments
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
@@ -85,10 +87,12 @@ def create(api,pid,data):
     state={"environment":env,"config":cfg, "agents":{str(k):v for k,v in agents.items()}, "phase":"plan" if mode=="workflow" else "discussion",
            "steps":[], "approved":False,"metrics":{},"calls":0,"active_seconds":0,"error":"",
            "repo":api.one("select repo from projects where id=?",(pid,))["repo"]}
+    refs=attachments.prepare(data)
     with api.db() as c:
         tid=c.execute("insert into tasks(project_id,agent_id,prompt,created,mode) values(?,?,?,?,?)",
                       (pid,cfg["leader_id"],prompt,time.time(),mode)).lastrowid
         c.execute("insert into team_runs(task_id,state) values(?,?)",(tid,json.dumps(state,ensure_ascii=False)))
+        attachments.store(c,tid,refs)
     api.POOL.submit(run,api,tid)
     return {"id":tid}
 
@@ -378,7 +382,7 @@ def run(api,tid):
                     sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
                     if cfg.get("require_godot"):prompt+="\nImplement the actual Godot project files using write_file. Inspect existing files first; keep the project runnable. Use godot_check after changes. Return a concise list of changed paths and limitations."
-                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","execute","godot","research"))
+                    current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","research",*registry.permissions()))
                     step["status"]="reviewing"; save()
                     api.artifact(tid,f"step:{step['id']}:{len(attempts)}",step["id"]+f"-attempt-{len(attempts)}.md","deliverable",current["work"],step["agent_id"])
                 boundary()
@@ -424,6 +428,12 @@ def run(api,tid):
                     if not check["passed"]:
                         current["review"]={"verdict":"FAIL","feedback":check["feedback"]}
                     else: qa_base+="\nVerified runner result: "+check["feedback"]
+                if current.get("review") is None and not cfg.get("require_tests") and not cfg.get("require_godot"):
+                    review_perms=registry.review_permissions(env)&set(json.loads(reviewer["tools"]))
+                    if review_perms and "adapter_review" not in current:
+                        current["adapter_review"]=text_agent(reviewer,qa_base+"\nExecutor report: "+current["work"][:5000]+"\nInspect actual relevant project files with read-only adapter tools where applicable. Use recorded evidence. Do not invent visual assessment or modify files.",("read","list",*review_perms))
+                        save()
+                    if current.get("adapter_review"):qa_base+="\nIndependent technical inspection: "+current["adapter_review"][:4000]
                 if current.get("review") is None:
                     # Reserve room for reviewer instructions, response and JSON overhead.
                     # This is intentionally a conservative character estimate, not an

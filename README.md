@@ -350,9 +350,8 @@ permit them. Python and Godot execute in the existing Bubblewrap sandbox, with
 no host fallback; installing an engine does not grant agents access to it in
 other projects. This is capability isolation, not a separate container or
 package environment per project. Godot remains optional:
-`./install.sh --no-model --with-godot`. Design editors are detected in PATH
-and operated manually; this release does not install or automate these GUI
-applications, generate raster artwork, or provide a general shell.
+`./install.sh --no-model --with-godot`. Inkscape has a sandboxed CLI adapter for SVG inspection/export. Other design
+editors are detected in PATH and operated manually; there is no general shell.
 
 Extension points: `project_env.py` registers profiles and capability metadata,
 `server.py` enforces runtime permissions, and adapters provide scoped tools.
@@ -405,3 +404,76 @@ accepted as environment definitions.
 - **Таймлайн** shows an animated flow of actual recorded handoffs (last 24),
   active agents, and the original duration chart and handoff history. Reduced
   motion preferences disable animation.
+
+## Universal adapters and design workflow
+
+Adapters are registered by trusted application code in `builtin_adapters.py`
+using the `Adapter` / `Tool` contract in `adapter_registry.py`. The catalog
+(`GET /api/adapters`, also returned by `/api/environments`) describes the
+required capability, individual agent permission, typed tool schemas, runtime
+status, supported configuration modes and optional manual operations. UI
+project environment cards and agent tool choices are generated from the
+registry. To add another adapter, implement status/configure/execute, register
+its declared tools and capability, and provide adapter-specific validation and
+sandboxing. The dispatcher checks the task's project, environment, tool ID,
+required agent permissions and argument names before invoking the adapter.
+There is no arbitrary command/hook facility or automatic loading of Python from
+project folders. Only trusted, reviewed application adapters can register tools.
+
+The existing Python and Godot agent execution tools are now routed through the
+registry. Godot retains its established project editor and build API. The
+first new adapter is Inkscape 1.x, available under the Design capability.
+In **Окружение → Адаптеры**, enable or disable individual capabilities, see
+native runtime status, and choose a global executable where supported.
+For an empty managed Design project, **Создать команду дизайна** creates
+an Art Director, Designer and independent QA agent using an installed local
+model. Individual agent permissions can also be edited as usual.
+
+The Inkscape adapter uses the existing Bubblewrap no-network sandbox. It accepts
+only self-contained UTF-8 SVG, without DTD/entities, script, active foreign
+objects, or linked external assets (embedded PNG/JPEG/WebP links are allowed).
+The SVG is copied to an isolated read-only input directory. Only a temporary
+output directory is writable by the renderer. Output is checked before
+saving to a new path in a managed project; existing files are never overwritten.
+The runner is time/resource bounded, and must fail if isolation is unavailable.
+System font configuration is exposed read-only; user-specific fonts and
+external asset references are not supported in this initial adapter.
+
+- `inkscape_inspect` (read and Inkscape permission): reports real document
+  geometry and object bounds; not visual QA.
+- `inkscape_export` (read, write and Inkscape permission): exports PNG, PDF or
+  EPS. It accepts page/drawing area, DPI (36–600), optional PNG width/height
+  (up to 8192 per dimension and 32 Mi pixels), PNG background #RRGGBB and
+  opacity, PDF version 1.4/1.5, optional text-to-path for vector formats.
+  Width/height override DPI in the Inkscape CLI; if both dimensions are
+  supplied the output must match both (no distortion). The output header,
+  dimensions or format are checked. Completion records source, settings,
+  output paths, and sizes in task artifacts; files are available to download
+  directly in the task and in **Файлы**. Source SVG remains editable.
+- Manual export/inspection is available from the adapter card and queues a
+  normal stoppable task, without running a language model. Install a native
+  Inkscape 1.x with the distribution's package manager if it is missing
+  (on CachyOS/Arch: `sudo pacman -S --needed inkscape`); the adapter detects
+  or lets the user select the installed executable. It does not install
+  system packages from the web UI in this version.
+
+Blender, Krita, ComfyUI and Adobe Illustrator automation are future adapters,
+not implemented integrations. No native .ai export, CMYK prepress validation,
+automated image generation, or visual assessment of generated output is claimed.
+A PDF/SVG may be opened in supported vector editors for further editing.
+
+### Reference images on tasks
+
+Attach up to three PNG/JPEG image references, each at most 4 MiB and 8192 px
+per side (24 Mi pixels maximum), when sending a team request or an individual
+agent task. References are stored with the task in SQLite, displayed in its
+detail view, scoped to its project, and deleted at permanent project deletion.
+They do not enter Git or web-research requests automatically. The server checks
+Ollama's local model metadata for the `vision` capability; supported models get
+base64 images on the latest user message, including planning and QA calls.
+Other models receive only names and dimensions plus an explicit instruction
+not to claim they saw the reference. The journal records this capability result
+per agent. Models with vision still need to support the requested tool calling
+and/or structured response mode for a given workflow. Reference images use
+additional model context and VRAM. Repository ZIP archives do not include task
+images or database contents.

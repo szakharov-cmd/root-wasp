@@ -7,12 +7,16 @@ import game
 import runner
 import repositories
 import components
+import builtin_adapters
+import adapter_registry as registry
 
 CAPABILITIES = {
     "python": {"label":"Python", "description":"Sandboxed Python and unittest execution", "permission":"execute"},
     "godot": {"label":"Godot 4", "description":"GDScript checks, tests and game builds", "permission":"godot"},
-    "design": {"label":"Design", "description":"Design briefs and assets; external editors are manual", "permission":None},
+    "design": {"label":"Design", "description":"Design briefs, assets and sandboxed Inkscape export", "permission":"inkscape"},
 }
+for adapter in registry.REGISTRY.values():
+    CAPABILITIES.setdefault(adapter.capability,{"label":adapter.label,"description":adapter.description,"permission":adapter.permission})
 PROFILES = {
     "general": {"label":"General / assistant","capabilities":[]},
     "python": {"label":"Python / software","capabilities":["python"]},
@@ -38,6 +42,7 @@ def infer(c,p):
     caps=[]
     if "execute" in tools or (team and team["require_tests"]):caps.append("python")
     if "godot" in tools or (team and team["require_godot"]) or (p["repo"] and (pathlib.Path(p["repo"])/"project.godot").is_file()):caps.append("godot")
+    if "inkscape" in tools:caps.append("design")
     return normalize({"profile":caps[0] if len(caps)==1 else "custom" if caps else "general","capabilities":caps})
 
 def init(c):
@@ -55,7 +60,7 @@ def get(api,pid,c=None):
 
 def allowed(config,tools):
     caps=config["capabilities"]
-    return [t for t in tools if t not in ("execute","godot") or (t=="execute" and "python" in caps) or (t=="godot" and "godot" in caps)]
+    return [t for t in tools if registry.permission_capability(t) is None or registry.permission_capability(t) in caps]
 
 def require(api,pid,cap):
     if cap not in get(api,pid)["capabilities"]:raise ValueError("Enable "+cap+" in the project environment first")
@@ -77,17 +82,21 @@ def update(api,pid,data):
     return config
 
 def catalog():
-    return {"profiles":PROFILES,"capabilities":CAPABILITIES}
+    return {"profiles":PROFILES,"capabilities":CAPABILITIES,"adapters":registry.catalog()}
 
 def status(api,pid):
     config=get(api,pid)
     adapters={}
-    for cap in config["capabilities"]:
-        if cap=="python":adapters[cap]={"installed":True,"version":sys.version.split()[0],"sandbox":runner.status()["installed"]}
-        elif cap=="godot":adapters[cap]=components.status(api,pid)
-        elif cap=="design":
-            adapters[cap]={"editors":[{"name":name,"path":shutil.which(cmd)} for name,cmd in (("Inkscape","inkscape"),("Krita","krita"),("Blender","blender"),("GIMP","gimp"))],"manual":True}
-    return {"environment":config,"adapters":adapters}
+    integrations=[]
+    for item in registry.catalog():
+        a=registry.REGISTRY[item["id"]]
+        enabled=a.capability in config["capabilities"]
+        info=a.status(api,pid) if enabled else {}
+        integrations.append({**item,"enabled":enabled,"status":info})
+        if enabled:adapters[a.id]=info
+    if "design" in config["capabilities"]:
+        adapters["design"]={"editors":[{"name":name,"path":shutil.which(cmd)} for name,cmd in (("Krita","krita"),("Blender","blender"),("GIMP","gimp"))],"manual":True}
+    return {"environment":config,"adapters":adapters,"integrations":integrations}
 
 def scaffold_extras(dest,config):
     (dest/"docs").mkdir(exist_ok=True)

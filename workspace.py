@@ -6,6 +6,7 @@ import shutil
 import re
 import subprocess
 import time
+import attachments
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 TERMINAL = ("done", "cancelled", "failed", "needs_review")
@@ -94,9 +95,13 @@ def detail(api,pid,tid):
     if t["mode"] in ("workflow","discussion"):
         state,control=api.workflow.get_run(api,tid)
         t["workflow"]=api.workflow.public_state(state); t["control"]=control
+    t["attachments"]=attachments.metadata(api,tid)
     t["executions"]=api.executions(tid)
     t["events"]=journal(api,pid,tid)
     t["artifacts"]=artifacts(api,pid,tid)
+    t["outputs"]=[]
+    for a in api.rows("select content from artifacts where task_id=? and kind='export' order by id",(tid,)):
+        t["outputs"].extend(json.loads(a["content"]))
     # Recent samples, retained in SQLite for the task; downsample older recordings.
     samples=api.rows("select * from resource_samples where task_id=? order by id",(tid,))
     stride=max(1,(len(samples)+239)//240)
@@ -130,7 +135,7 @@ def purge(api,pid,confirmation,delete_repo=False):
             raise ValueError("Move the project to trash and confirm its exact name")
         if c.execute("select id from tasks where project_id=? and status in (%s)"%(",".join("?"*len(ACTIVE))),(pid,*ACTIVE)).fetchone():
             raise ValueError("Active tasks must be stopped before deletion")
-        for table in ("artifacts","workspace_events","resource_samples","execution_runs","team_runs"):
+        for table in ("artifacts","workspace_events","resource_samples","execution_runs","team_runs","task_attachments"):
             c.execute(f"delete from {table} where task_id in (select id from tasks where project_id=?)",(pid,))
         # Keep IDs reserved so a previously queued worker can never pick up a new task with the same ID.
         c.execute("update tasks set agent_id=0,prompt='',result='',logs='[]',status='deleted',mode='direct',archived=1,stop_requested=1 where project_id=?",(pid,))
