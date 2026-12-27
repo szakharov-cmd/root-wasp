@@ -14,15 +14,19 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+import updater
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DATA = pathlib.Path(os.environ.get("STUDIO_DATA", ROOT / "data")).resolve()
-OLLAMA = "http://127.0.0.1:11434"
+OLLAMA_PORT = int(os.environ.get("STUDIO_OLLAMA_PORT", "11434"))
+OLLAMA = f"http://127.0.0.1:{OLLAMA_PORT}"
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 PORT = int(os.environ.get("STUDIO_PORT", "3000"))
 MAX_BODY = 128 * 1024
 MAX_STEPS = 12
 POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 LOCK = threading.RLock()
+MUTATION = threading.Lock()
 
 def db():
     c = sqlite3.connect(DATA / "studio.db", timeout=15)
@@ -55,7 +59,7 @@ def execute(sql,args=()):
 
 def ollama(path, data=None, timeout=10):
     req=urllib.request.Request(OLLAMA+path, data=None if data is None else json.dumps(data).encode(), headers={"Content-Type":"application/json"})
-    with urllib.request.urlopen(req,timeout=timeout) as r:
+    with LOCAL_HTTP.open(req,timeout=timeout) as r:
         return json.load(r)
 
 def hardware():
@@ -96,7 +100,7 @@ def models():
     try:
         tags=ollama("/api/tags").get("models",[])
         running=ollama("/api/ps").get("models",[])
-        return {"online":True,"models":[{"name":x["name"],"size":x.get("size",0),"details":x.get("details",{})} for x in tags if not remote_model(x["name"]) and not x.get("remote_host") and not x.get("remote_model")],"running":running}
+        return {"port":OLLAMA_PORT,"online":True,"models":[{"name":x["name"],"size":x.get("size",0),"details":x.get("details",{})} for x in tags if not remote_model(x["name"]) and not x.get("remote_host") and not x.get("remote_model")],"running":running}
     except (OSError,ValueError,KeyError) as e:
         return {"online":False,"models":[],"running":[],"error":str(e)}
 
@@ -260,23 +264,37 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin not in (f"http://127.0.0.1:{PORT}",f"http://localhost:{PORT}"): raise PermissionError("Cross-origin request rejected")
         if self.headers.get("Sec-Fetch-Site")=="cross-site": raise PermissionError("Cross-site request rejected")
     def do_GET(self): self.handle_request(False)
-    def do_POST(self): self.handle_request(True)
+    def do_POST(self):
+        if not MUTATION.acquire(blocking=False):
+            self.send_json({"error":"Another operation is in progress. Try again shortly."},409); return
+        try: self.handle_request(True)
+        finally: MUTATION.release()
     def handle_request(self,post):
         try:
             self.guard()
             path=urlparse(self.path).path
             if not post and path in ("/","/app.js","/style.css"):
                 f=ROOT/"static"/("index.html" if path=="/" else path[1:])
-                b=f.read_bytes(); self.send_response(200); self.send_header("Content-Type",{"/":"text/html; charset=utf-8","/app.js":"text/javascript; charset=utf-8","/style.css":"text/css; charset=utf-8"}[path]); self.send_header("Content-Length",str(len(b))); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(b); return
+                b=f.read_bytes(); self.send_response(200); self.send_header("Content-Type",{"/":"text/html; charset=utf-8","/app.js":"text/javascript; charset=utf-8","/style.css":"text/css; charset=utf-8"}[path]); self.send_header("Content-Length",str(len(b))); self.send_header("Cache-Control","no-store"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(b); return
             data={}
             if post:
                 if self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError("JSON required")
                 n=int(self.headers.get("Content-Length",0))
                 if n>MAX_BODY or n<1: raise ValueError("Invalid body size")
                 data=json.loads(self.rfile.read(n))
+            if path=="/api/update/status" and not post:
+                self.send_json(updater.read_status()); return
+            if post and updater.read_status().get("state") in updater.PENDING:
+                self.send_json({"error":"RootWasp is updating. Please wait."},409); return
+            if post and path=="/api/update/check":
+                self.send_json(updater.check()); return
+            if post and path=="/api/update/apply":
+                if rows("select id from tasks where status in ('queued','running')"):
+                    raise ValueError("Wait for queued and running tasks before updating")
+                self.send_json(updater.schedule(str(data.get("target",""))),202); return
             if path=="/api/status" and not post:
                 hw=hardware(); m=models()
-                self.send_json({"hardware":hw,"ollama":m,"parallel":1}); return
+                self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1}); return
             if path=="/api/projects":
                 if post:
                     name=str(data.get("name","")).strip()
