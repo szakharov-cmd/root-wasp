@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Local-only agent workspace. Python standard library, no account required."""
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+ROOT = pathlib.Path(__file__).resolve().parent
+DATA = pathlib.Path(os.environ.get("STUDIO_DATA", ROOT / "data")).resolve()
+OLLAMA = "http://127.0.0.1:11434"
+PORT = int(os.environ.get("STUDIO_PORT", "3000"))
+MAX_BODY = 128 * 1024
+MAX_STEPS = 12
+POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+LOCK = threading.RLock()
+
+def db():
+    c = sqlite3.connect(DATA / "studio.db", timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init():
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA / "repos").mkdir(exist_ok=True)
+    with db() as c:
+        c.executescript("""
+        pragma journal_mode=wal;
+        create table if not exists projects(id integer primary key, name text not null, description text not null default '', repo text not null default '');
+        create table if not exists agents(id integer primary key, project_id integer not null, name text not null, role text not null, model text not null, prompt text not null, tools text not null default '[]', context integer not null default 16384);
+        create table if not exists tasks(id integer primary key, project_id integer not null, agent_id integer not null, prompt text not null, status text not null default 'queued', result text not null default '', logs text not null default '[]', created real not null);
+        """)
+        c.execute("update tasks set status='interrupted' where status in ('running','queued')")
+
+def rows(sql, args=()):
+    with db() as c:
+        return [dict(r) for r in c.execute(sql,args).fetchall()]
+
+def one(sql,args=()):
+    result=rows(sql,args)
+    if not result: raise ValueError("Object not found")
+    return result[0]
+
+def execute(sql,args=()):
+    with db() as c: return c.execute(sql,args).lastrowid
+
+def ollama(path, data=None, timeout=10):
+    req=urllib.request.Request(OLLAMA+path, data=None if data is None else json.dumps(data).encode(), headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=timeout) as r:
+        return json.load(r)
+
+def hardware():
+    gpus=[]
+    try:
+        out=subprocess.check_output(["nvidia-smi","--query-gpu=name,memory.total,memory.free","--format=csv,noheader,nounits"],text=True,timeout=5)
+        for line in out.strip().splitlines():
+            name,total,free=[x.strip() for x in line.rsplit(",",2)]
+            gpus.append({"name":name,"total":int(total)*1048576,"free":int(free)*1048576})
+    except (OSError,ValueError,subprocess.SubprocessError): pass
+    mem={}
+    try:
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            k,v=line.split(":",1); mem[k]=int(v.split()[0])*1024
+    except (OSError,ValueError): pass
+    cpu="Unknown"
+    try:
+        cpu=next(x.split(":",1)[1].strip() for x in pathlib.Path("/proc/cpuinfo").read_text().splitlines() if x.startswith("model name"))
+    except (OSError,StopIteration): pass
+    return {"gpus":gpus,"ram_total":mem.get("MemTotal",0),"ram_available":mem.get("MemAvailable",0),"cpu":cpu, "disk_free":shutil.disk_usage(DATA).free, "platform":"Linux" if os.sys.platform.startswith("linux") else os.sys.platform}
+
+def compatibility(size, context, hw):
+    # File size approximates quantized weights; actual architecture/cache can differ.
+    if not size: return {"status":"unknown","estimate":0,"reason":"Model size unavailable"}
+    # A deliberately conservative rough budget; not measured runtime VRAM.
+    overhead = max(1.5*1024**3, size*.12) + max(0, context-4096)*0.00012*1024**3
+    estimate=int(size+overhead)
+    gpu=max((x["free"] for x in hw["gpus"]),default=0)
+    ram=hw["ram_available"]
+    if gpu and estimate <= gpu: status,reason="likely","Estimated room on GPU"
+    elif gpu and estimate <= gpu+max(0,ram-4*1024**3): status,reason="offload","May require CPU/RAM offload; slower"
+    elif not gpu and estimate <= max(0,ram-4*1024**3): status,reason="offload","CPU inference only / GPU not detected"
+    elif not gpu and not ram: status,reason="unknown","Hardware detection unavailable"
+    else: status,reason="tight","Insufficient estimated free memory"
+    return {"status":status,"estimate":estimate,"reason":reason}
+
+def models():
+    try:
+        tags=ollama("/api/tags").get("models",[])
+        running=ollama("/api/ps").get("models",[])
+        return {"online":True,"models":[{"name":x["name"],"size":x.get("size",0),"details":x.get("details",{})} for x in tags if not remote_model(x["name"]) and not x.get("remote_host") and not x.get("remote_model")],"running":running}
+    except (OSError,ValueError,KeyError) as e:
+        return {"online":False,"models":[],"running":[],"error":str(e)}
+
+def remote_model(name):
+    return not isinstance(name,str) or bool(re.search(r"(?:^|[:/\-])cloud(?:$|[:/\-])",name,re.I))
+
+def project_repo(pid):
+    p=one("select * from projects where id=?",(pid,))
+    if not p["repo"]: raise ValueError("No project repository connected")
+    root=pathlib.Path(p["repo"]).resolve()
+    if not root.is_dir(): raise ValueError("Repository folder unavailable")
+    return root
+
+def path_for(root, name):
+    if not isinstance(name,str) or not name or "\x00" in name: raise ValueError("Invalid path")
+    rel=pathlib.Path(name)
+    if rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts: raise ValueError("Path outside workspace or protected")
+    target=root.joinpath(rel)
+    # Reject symlinks, including symlinks pointing to other projects.
+    for p in [target,*target.parents]:
+        if p==root: break
+        if p.is_symlink(): raise ValueError("Symlinks not allowed")
+    resolved=target.resolve()
+    if not resolved.is_relative_to(root): raise ValueError("Path outside workspace")
+    return resolved
+
+def log(tid,msg):
+    with LOCK,db() as c:
+        old=json.loads(c.execute("select logs from tasks where id=?",(tid,)).fetchone()[0])
+        old.append({"time":time.time(),"message":str(msg)[:1000]})
+        c.execute("update tasks set logs=? where id=?",(json.dumps(old[-150:]),tid))
+
+def schema(name,desc,props,required):
+    return {"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":required}}}
+
+S={"type":"string"}
+TOOLS={
+    "read":schema("read_file","Read text file in project workspace",{"path":S},["path"]),
+    "list":schema("list_files","List project files relative to the project root",{},[]),
+    "write":schema("write_file","Write UTF-8 file in project workspace",{"path":S,"content":S},["path","content"]),
+    "delegate":schema("delegate","Ask another agent in this project to complete a focused task",{"agent":S,"task":S},["agent","task"]),
+}
+
+def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None):
+    if budget is None: budget=[36]
+    if depth>2 or agent["id"] in chain: raise ValueError("Delegation depth or cycle limit")
+    if remote_model(agent["model"]): raise ValueError("Cloud models are disabled")
+    installed={m["name"] for m in models()["models"]}
+    if agent["model"] not in installed: raise ValueError("Model not installed locally or Ollama offline")
+    available=rows("select id,name,role from agents where project_id=? and id!=?",(agent["project_id"],agent["id"]))
+    project=one("select * from projects where id=?",(agent["project_id"],))
+    permissions=json.loads(agent["tools"])
+    tools=[TOOLS[x] for x in permissions if x in TOOLS and (x!="delegate" or depth<2)]
+    system=f"You are {agent['name']}, role: {agent['role']}. Project: {project['name']}. {project['description']}\n{agent['prompt']}\nUse tools for actual file access and delegation. Never claim actions you did not perform. Other agents: {json.dumps(available,ensure_ascii=False)}. Do not access outside this project. Report what you could not verify."
+    history=rows("select prompt,result from tasks where agent_id=? and status='done' and id!=? order by id desc limit 4",(agent["id"],tid))
+    messages=[{"role":"system","content":system}]
+    for item in reversed(history):
+        messages.extend([{"role":"user","content":item["prompt"][:3500]},{"role":"assistant","content":item["result"][:3500]}])
+    messages.append({"role":"user","content":prompt})
+    for step in range(MAX_STEPS):
+        budget[0]-=1
+        if budget[0]<0: raise ValueError("Task-wide model call budget exhausted")
+        log(tid,f"{agent['name']}: model step {step+1} ({agent['model']})")
+        req={"model":agent["model"],"messages":messages,"stream":False,"options":{"num_ctx":agent["context"],"num_predict":2048}}
+        if tools: req["tools"]=tools
+        response=ollama("/api/chat",req,timeout=600)
+        msg=response.get("message",{})
+        calls=msg.get("tool_calls",[])
+        if not calls:
+            answer=msg.get("content","").strip()
+            if not answer: raise ValueError("Model returned no answer")
+            log(tid,f"{agent['name']}: finished")
+            return answer
+        messages.append({"role":"assistant","content":msg.get("content",""),"tool_calls":calls})
+        for call in calls[:4]:
+            fn=call.get("function",{}); name=fn.get("name")
+            args=fn.get("arguments",{})
+            try:
+                if isinstance(args,str): args=json.loads(args)
+                allowed={TOOLS[x]["function"]["name"] for x in permissions if x in TOOLS}
+                if name not in allowed: raise ValueError("Tool not permitted")
+                log(tid,f"{agent['name']}: {name} {args.get('path',args.get('agent',''))}")
+                if name=="delegate":
+                    other=next((x for x in available if x["name"]==args["agent"] or str(x["id"])==str(args["agent"])),None)
+                    if not other: raise ValueError("Agent does not exist in this project")
+                    child=one("select * from agents where id=?",(other["id"],))
+                    answer=run_agent(child,str(args["task"])[:10000],tid,depth+1,(*chain,agent["id"]),budget)
+                else:
+                    root=project_repo(agent["project_id"])
+                    if name=="list_files":
+                        names=[]
+                        for base,dirs,files in os.walk(root,followlinks=False):
+                            dirs[:]=[d for d in dirs if d not in (".git",".godot","node_modules",".venv") and not pathlib.Path(base,d).is_symlink()]
+                            for f in files:
+                                file=pathlib.Path(base,f)
+                                if not file.is_symlink(): names.append(str(file.relative_to(root)))
+                                if len(names)>=250: break
+                            if len(names)>=250: break
+                        answer="\n".join(names)
+                    elif name=="read_file":
+                        p=path_for(root,args["path"])
+                        with p.open("rb") as f: content=f.read(32001)
+                        answer=content[:32000].decode("utf-8",errors="replace")+("\n[truncated]" if len(content)>32000 else "")
+                    elif name=="write_file":
+                        # Only write to a Studio-owned clone, never arbitrary attached directories.
+                        if not root.is_relative_to((DATA/"repos").resolve()): raise ValueError("Writes allowed only in Studio-managed clones")
+                        p=path_for(root,args["path"]); content=args["content"]
+                        if not isinstance(content,str) or len(content)>64000: raise ValueError("File content too large")
+                        p.parent.mkdir(parents=True,exist_ok=True)
+                        p.write_text(content,encoding="utf-8")
+                        answer=f"Wrote {args['path']} ({len(content)} characters)"
+                    else: raise ValueError("Unknown tool")
+            except Exception as e: answer="Tool error: "+str(e)
+            messages.append({"role":"tool","tool_name":name,"content":str(answer)[:36000]})
+    raise ValueError("Maximum agent steps reached")
+
+def run_task(tid):
+    try:
+        task=one("select * from tasks where id=?",(tid,))
+        execute("update tasks set status='running' where id=?",(tid,))
+        agent=one("select * from agents where id=? and project_id=?",(task["agent_id"],task["project_id"]))
+        answer=run_agent(agent,task["prompt"],tid)
+        execute("update tasks set result=?,status='done' where id=?",(answer,tid))
+    except Exception as e:
+        execute("update tasks set result=?,status='failed' where id=?",(str(e),tid))
+
+def clone_repo(pid,url):
+    # Only public HTTPS GitHub repositories, no credentials or arbitrary hosts.
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?",url):
+        raise ValueError("Use a public HTTPS GitHub repository URL")
+    one("select id from projects where id=?",(pid,))
+    dest=DATA/"repos"/str(pid)
+    if dest.exists(): raise ValueError("This project already has a managed checkout; use it or create a new project")
+    env=dict(os.environ,GIT_TERMINAL_PROMPT="0",GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_ASKPASS="/bin/false")
+    try:
+        subprocess.run(["git","-c","credential.helper=","-c","core.hooksPath=/dev/null","clone","--no-recurse-submodules","--depth","1",url,str(dest)],env=env,check=True,capture_output=True,text=True,timeout=180)
+    except (OSError,subprocess.SubprocessError) as e:
+        if dest.exists(): shutil.rmtree(dest)
+        raise ValueError("Clone failed: "+str(getattr(e,"stderr",None) or e)[:1000])
+    execute("update projects set repo=? where id=?",(str(dest),pid))
+    return str(dest)
+
+def agent_data(data):
+    model=str(data.get("model","")).strip()
+    if not model or remote_model(model): raise ValueError("Choose a local model")
+    context=int(data.get("context",16384))
+    if context not in (4096,8192,16384,32768,65536): raise ValueError("Invalid context length")
+    name=str(data.get("name","")).strip()
+    if not name: raise ValueError("Agent name required")
+    tools=[x for x in data.get("tools",[]) if x in TOOLS]
+    return (name[:100],str(data.get("role",""))[:300],model[:160],str(data.get("prompt",""))[:12000],json.dumps(tools),context)
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self,obj,status=200):
+        data=json.dumps(obj,ensure_ascii=False).encode()
+        self.send_response(status); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(data))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(data)
+    def guard(self):
+        host=self.headers.get("Host","")
+        if host not in (f"127.0.0.1:{PORT}",f"localhost:{PORT}"): raise PermissionError("Local host only")
+        origin=self.headers.get("Origin")
+        if origin and origin not in (f"http://127.0.0.1:{PORT}",f"http://localhost:{PORT}"): raise PermissionError("Cross-origin request rejected")
+        if self.headers.get("Sec-Fetch-Site")=="cross-site": raise PermissionError("Cross-site request rejected")
+    def do_GET(self): self.handle_request(False)
+    def do_POST(self): self.handle_request(True)
+    def handle_request(self,post):
+        try:
+            self.guard()
+            path=urlparse(self.path).path
+            if not post and path in ("/","/app.js","/style.css"):
+                f=ROOT/"static"/("index.html" if path=="/" else path[1:])
+                b=f.read_bytes(); self.send_response(200); self.send_header("Content-Type",{"/":"text/html; charset=utf-8","/app.js":"text/javascript; charset=utf-8","/style.css":"text/css; charset=utf-8"}[path]); self.send_header("Content-Length",str(len(b))); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(b); return
+            data={}
+            if post:
+                if self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError("JSON required")
+                n=int(self.headers.get("Content-Length",0))
+                if n>MAX_BODY or n<1: raise ValueError("Invalid body size")
+                data=json.loads(self.rfile.read(n))
+            if path=="/api/status" and not post:
+                hw=hardware(); m=models()
+                self.send_json({"hardware":hw,"ollama":m,"parallel":1}); return
+            if path=="/api/projects":
+                if post:
+                    name=str(data.get("name","")).strip()
+                    if not name: raise ValueError("Project name required")
+                    self.send_json({"id":execute("insert into projects(name,description) values(?,?)",(name[:100],str(data.get("description",""))[:3000]))},201)
+                else:self.send_json(rows("select * from projects order by id"))
+                return
+            match=re.fullmatch(r"/api/projects/(\d+)/(agents|tasks|repo)",path)
+            if match:
+                pid=int(match[1]); what=match[2]; one("select id from projects where id=?",(pid,))
+                if what=="agents":
+                    if post:
+                        self.send_json({"id":execute("insert into agents(project_id,name,role,model,prompt,tools,context) values(?,?,?,?,?,?,?)",(pid,*agent_data(data)))},201)
+                    else:self.send_json(rows("select * from agents where project_id=? order by id",(pid,)))
+                elif what=="tasks":
+                    if post:
+                        aid=int(data["agent_id"]); one("select id from agents where id=? and project_id=?",(aid,pid))
+                        prompt=str(data["prompt"]).strip()
+                        if not prompt: raise ValueError("Task required")
+                        tid=execute("insert into tasks(project_id,agent_id,prompt,created) values(?,?,?,?)",(pid,aid,prompt[:12000],time.time()))
+                        POOL.submit(run_task,tid); self.send_json({"id":tid},201)
+                    else:self.send_json(rows("select * from tasks where project_id=? order by id desc",(pid,)))
+                elif what=="repo" and post:
+                    if data.get("mode")=="local":
+                        p=pathlib.Path(str(data.get("path",""))).expanduser().resolve()
+                        if not (p/".git").exists(): raise ValueError("Choose a local Git checkout")
+                        if p==pathlib.Path.home() or p==pathlib.Path("/"): raise ValueError("Choose a dedicated checkout")
+                        execute("update projects set repo=? where id=?",(str(p),pid)); self.send_json({"path":str(p)})
+                    else:self.send_json({"path":clone_repo(pid,str(data.get("url","")))})
+                else:self.send_json({"error":"Not found"},404)
+                return
+            edit=re.fullmatch(r"/api/projects/(\d+)/agents/(\d+)",path)
+            if post and edit:
+                pid,aid=map(int,edit.groups())
+                one("select id from agents where project_id=? and id=?",(pid,aid))
+                if rows("select id from tasks where project_id=? and status in ('queued','running')",(pid,)):
+                    raise ValueError("Wait for active project tasks before editing agents")
+                execute("update agents set name=?,role=?,model=?,prompt=?,tools=?,context=? where id=? and project_id=?",(*agent_data(data),aid,pid))
+                self.send_json({"id":aid}); return
+            if post and path=="/api/pull":
+                name=str(data.get("model",""))
+                if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}",name) or remote_model(name): raise ValueError("Local model tag required")
+                self.send_json(ollama("/api/pull",{"model":name,"stream":False},timeout=1800)); return
+            if post and path=="/api/compat":
+                hw=hardware(); installed=models()["models"]
+                m=next((x for x in installed if x["name"]==data.get("model")),{"size":0})
+                self.send_json(compatibility(m["size"],int(data.get("context",16384)),hw)); return
+            self.send_json({"error":"Not found"},404)
+        except PermissionError as e:self.send_json({"error":str(e)},403)
+        except (ValueError,KeyError,TypeError) as e:self.send_json({"error":str(e)},400)
+        except Exception as e:self.send_json({"error":str(e)},500)
+
+if __name__=="__main__":
+    init()
+    print(f"RootWasp: http://127.0.0.1:{PORT}",flush=True)
+    ThreadingHTTPServer(("127.0.0.1",PORT),Handler).serve_forever()
