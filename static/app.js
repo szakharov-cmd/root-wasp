@@ -302,7 +302,7 @@ function artifactList(items){
 function nameFor(t,id){return t?.workflow?.participants?.[String(id)]?.name||roleName(id)}
 function journalList(events,project=false){
   if(!events.length)return '<div class="empty compact">Событий пока нет.</div>';
-  return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+taskNumber(e)+'</button>':'')+'</span></div>').join('')+'</div>';
+  return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='output_check'?'Проверка файлов':e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+taskNumber(e)+'</button>':'')+'</span></div>').join('')+'</div>';
 }
 function liveAgents(t){
   const active=new Set();for(const e of t.events||[]){if(e.kind==='model_start')active.add(e.agent_id);else if(['model_end','agent_done'].includes(e.kind))active.delete(e.agent_id)}
@@ -365,7 +365,7 @@ function drawCharts(){
 function taskAttention(t){
   const w=t.workflow||{}, step=(w.steps||[]).find(x=>x.status!=='pass'), review=step?.attempts?.at(-1)?.review;
   if(t.status==='waiting_approval')return ['Нужно ваше согласование','Проверьте план и нажмите «Согласовать», чтобы команда начала работу.'];
-  if(t.status==='needs_review')return [(w.attention==='missing_outputs'||(!t.workflow&&t.result?.includes('Missing or unverified required output files')))?'Не хватает итоговых файлов':w.attention==='user_action'?'От вас требуется действие':'Нужно ваше решение',review?.feedback||t.result||'QA не принял результат. Продолжите работу или уточните ТЗ.'];
+  if(t.status==='needs_review')return [(w.attention==='missing_outputs'||(!t.workflow&&t.result?.includes('Missing or unverified required output files')))?'Файлы этапа не готовы — QA заблокирован':w.attention==='user_action'?'От вас требуется действие':'Нужно ваше решение',review?.feedback||t.result||'QA не принял результат. Продолжите работу или уточните ТЗ.'];
   if(t.status==='failed')return [w.attention==='call_limit'?'Исчерпан лимит вызовов модели':w.attention==='time_limit'?'Исчерпано активное время':w.attention==='context_limit'||/prompt is longer than the context length/i.test(w.error||'')?'Контекст модели переполнен':'Задача остановилась с ошибкой',w.error||t.result||'Откройте журнал для подробностей.'];
   if(t.status==='interrupted')return ['Работа прервана','Продолжите с сохранённого этапа или запустите новое поручение.'];
   if(t.status==='paused')return ['На паузе','Работа продолжится после вашего подтверждения.'];
@@ -447,13 +447,14 @@ function chatMessage(t){
     const progress=steps.filter(x=>x.status==='pass').length;
     s+='<div class="section-title"><h3>План и результаты</h3>'+tag(progress+' / '+steps.length+' QA PASS')+'</div><div class="workflow-steps">';
     for(const [i,step] of steps.entries()){
-      s+='<details class="workflow-step step-compact" data-detail="'+t.id+'-step-'+i+'" '+(t.status==='waiting_approval'?'open':'')+'><summary><span class="step-title">'+E(step.title)+'<small>'+E(person(step.agent_id))+'</small></span>'+workflowTag(step.status)+'</summary><div class="hint">'+E(person(step.agent_id))+(step.depends_on.length?' · зависит от '+E(step.depends_on.join(', ')):'')+'</div>'+markdown(step.task)+'<div class="hint">Критерии</div>'+markdown(step.criteria);
+      s+='<details class="workflow-step step-compact" data-detail="'+t.id+'-step-'+i+'" '+(t.status==='waiting_approval'?'open':'')+'><summary><span class="step-title">'+E(step.title)+'<small>'+E(person(step.agent_id))+'</small></span>'+workflowTag(step.status)+'</summary><div class="hint">'+E(person(step.agent_id))+(step.depends_on.length?' · зависит от '+E(step.depends_on.join(', ')):'')+'</div>'+markdown(step.task)+'<div class="hint">Критерии</div>'+markdown(step.criteria)+(step.output_kind&&step.output_kind!=='auto'?'<div class="hint">Результат этапа: '+E(({text:'концепция / текст',files:'файлы',image:'изображение'})[step.output_kind]||step.output_kind)+'</div>':'')+(step.outputs?.length?'<div class="hint">Ожидаемые файлы: '+E(step.outputs.join(', '))+'</div>':'');
       for(const [a,attempt] of step.attempts.entries()){
-        s+='<details data-detail="'+t.id+'-'+i+'-'+a+'"><summary>Попытка '+(a+1)+(attempt.review?' · QA '+E(attempt.review.verdict):'')+'</summary>';
+        s+='<details data-detail="'+t.id+'-'+i+'-'+a+'"><summary>Попытка '+(a+1)+(attempt.review?(attempt.review.code==='missing_outputs'?' · Файлы не созданы':' · QA '+E(attempt.review.verdict)):'')+'</summary>';
+        if(attempt.verified_outputs?.length)s+='<div class="hint">Проверенные файлы: '+E(attempt.verified_outputs.join(', '))+'</div>';
         if(attempt.work)s+='<div class="work-result">'+markdown(attempt.work)+'</div>';
         if(attempt.review_parts?.length)s+='<div class="hint">Проверка частей: '+E(attempt.review_parts.length)+' / '+E(attempt.review_total||attempt.review_parts.length)+'</div>'+attempt.review_parts.map(part=>'<div class="qa-result '+(part.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>Часть '+E(part.index)+' · '+E(part.verdict)+'</strong>'+markdown(part.feedback)+'</div>').join('');
         if(attempt.review_history?.length)s+='<div class="hint">Предыдущая проверка сохранена в истории.</div>';
-        if(attempt.review)s+='<div class="qa-result '+(attempt.review.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>QA '+E(attempt.review.verdict)+'</strong>'+markdown(attempt.review.feedback)+'</div>';
+        if(attempt.review)s+='<div class="qa-result '+(attempt.review.verdict==='PASS'?'qa-good':'qa-bad')+'"><strong>'+ (attempt.review.code==='missing_outputs'?'Проверка файлов · QA заблокирован':'QA '+E(attempt.review.verdict))+'</strong>'+markdown(attempt.review.feedback)+'</div>';
         s+='</details>';
       }
       s+='</details>';

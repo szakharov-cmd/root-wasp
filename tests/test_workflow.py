@@ -65,6 +65,74 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.task(tid)["status"],"done")
         self.assertTrue(server.workspace.detail(server,self.pid,tid)["deliverables"][0]["verified"])
 
+    def design_stage_fixture(self,rounds=2):
+        import hashlib
+        from test_adapters import png
+        server.execute("update projects set environment=? where id=?",(json.dumps({"profile":"design"}),self.pid))
+        server.execute("update agents set name='Image Artist',role='Generative artist',tools=? where id=?",(json.dumps(["read","write","image_generation"]),self.ids["Developer"]))
+        planner=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Concept","Art direction","local:latest","",json.dumps(["read"])))
+        root=server.DATA/"repos"/str(self.pid);root.mkdir()
+        server.execute("update projects set repo=? where id=?",(str(root),self.pid))
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":rounds})
+        plan={"requires_files":True,"outputs":["art.png"],"steps":[
+            {"id":"concept","agent_id":planner,"title":"Concept","task":"Describe concept","criteria":"Clear art direction","output_kind":"text","outputs":[],"depends_on":[]},
+            {"id":"art","agent_id":self.ids["Developer"],"title":"Generate art","task":"Render artwork","criteria":"Real art.png","output_kind":"image","outputs":["art.png"],"depends_on":["concept"]},
+            {"id":"report","agent_id":planner,"title":"Report","task":"Summarize","criteria":"Concise report","output_kind":"text","outputs":[],"depends_on":["art"]}]}
+        tid=self.create()
+        def record(agent=None):
+            data=png(32,32);(root/"art.png").write_bytes(data)
+            server.artifact(tid,"export:"+str(server.time.time_ns()),"manifest.json","export",json.dumps([{"path":"art.png","size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"adapter":"image_generation"}]),agent or self.ids["Developer"])
+            return "Generated real art.png"
+        return tid,plan,record,root
+
+    def test_design_no_qa_before_actual_image_and_auto_retry(self):
+        tid,plan,record,_=self.design_stage_fixture()
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,"I promise art.png",record,good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        state=self.state(tid);art=state["steps"][1]
+        self.assertEqual(art["attempts"][0]["review"]["code"],"missing_outputs")
+        self.assertEqual(art["attempts"][1]["verified_outputs"],["art.png"])
+        self.assertEqual(state["metrics"][str(self.ids["QA"])]["calls"],4)
+        handoffs=server.rows("select * from workspace_events where task_id=? and kind='handoff'",(tid,))
+        self.assertEqual(len([x for x in handoffs if x["source_id"]==self.ids["Developer"] and x["target_id"]==self.ids["QA"]]),1)
+        self.assertIn("concept/text-only",self.requests[2]["messages"][-1]["content"])
+        self.assertIn("images",self.requests[5]["messages"][-1])
+        self.assertNotIn("images",self.requests[-1]["messages"][-1])
+
+    def test_design_stale_or_other_agent_file_does_not_unlock_qa(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        record() # recorded earlier, before the actual producing attempt
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,"art.png exists"]):
+            workflow.run(server,tid)
+        self.assertEqual(self.state(tid)["attention"],"missing_outputs")
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["QA"])]["calls"],1)
+        workflow.control(server,self.pid,tid,"resume")
+        def wrong_agent():return record(self.ids["QA"])
+        with self.fake_model([wrong_agent,"still no new file"]):
+            workflow.run(server,tid)
+        self.assertEqual(self.state(tid)["attention"],"missing_outputs")
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["QA"])]["calls"],1)
+        self.assertTrue((root/"art.png").is_file())
+
+    def test_design_old_pass_reopens_missing_image_on_continue(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,"claim only"]):
+            workflow.run(server,tid)
+        state=self.state(tid)
+        art=state["steps"][1]
+        art["status"]="pass"
+        art["attempts"][-1]["review"]={"verdict":"PASS","feedback":"legacy QA believed claim"}
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        workflow.control(server,self.pid,tid,"resume")
+        workflow.run(server,tid)
+        self.assertEqual(self.state(tid)["steps"][1]["status"],"fail")
+        self.assertEqual(self.state(tid)["steps"][1]["attempts"][-1]["review"]["code"],"missing_outputs")
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["QA"])]["calls"],1)
+
     def test_follow_up_context_title_and_scope(self):
         workflow.save_team(server,self.pid,{**self.cfg,"approval":False})
         tid=self.create()

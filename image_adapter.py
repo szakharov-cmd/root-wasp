@@ -120,11 +120,11 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
     finally:result["duration"]=round(time.monotonic()-start,3)
     return result
 
-def visual_outputs(api,pid,tid):
-    """Select up to two verified PNG/JPEG outputs for actual local vision review."""
+def visual_outputs(api,pid,tid,items=None):
+    """Read verified PNG/JPEG outputs; scoped stages may review up to 40 files."""
     import deliverables
     found=[]
-    for f in deliverables.collect(api,pid,tid):
+    for f in (deliverables.collect(api,pid,tid) if items is None else items):
         if f["kind"]!="export" or not f["verified"] or not f["path"].lower().endswith((".png",".jpg",".jpeg")):continue
         p=deliverables.project_path(api,pid,f["path"])
         if not p or p.stat().st_size>MAX_IMAGE:continue
@@ -132,5 +132,5 @@ def visual_outputs(api,pid,tid):
             raw=p.read_bytes();attachments.dimensions(raw)
             found.append((f["path"],base64.b64encode(raw).decode()))
         except (ValueError,OSError):continue
-        if len(found)==2:break
+        if len(found)==(40 if items is not None else 2):break
     return found

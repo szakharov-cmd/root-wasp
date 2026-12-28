@@ -619,3 +619,19 @@ Visual QA проверяет каждый результат отдельным 
 для ошибки контекста новый размер применяется к сохранённому поручению
 без повторного выполнения завершённых работ. Все повторы учитываются
 в лимите вызовов.
+
+
+### Stage-level output verification
+
+The workflow plan now declares each stage's output kind (text, files, image)
+and the actual relative paths that stage must create. Concept stages receive
+text-only QA, not an instruction to inspect nonexistent images. Production
+stages must have live verified files recorded by the assigned executor during
+that attempt. A raster stage requires readable PNG/JPEG export evidence; a
+report or a reference image does not qualify. Only the verified stage outputs
+are supplied to visual QA. A missing output is a platform validation failure,
+not a QA model verdict: the design workflow retries the producing stage within
+its existing round, call and time limits. If it cannot produce the file, the
+task stops with the missing-output reason and can be continued. Existing plans
+are migrated conservatively using their declared paths and executor tools;
+legacy passes without evidence can be reopened before downstream work.

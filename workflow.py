@@ -241,11 +241,92 @@ def plan_validate(text,allowed):
             raise ValueError("Dependencies must reference earlier steps")
         title=str(step.get("title","")).strip(); task=str(step.get("task","")).strip(); criteria=str(step.get("criteria","")).strip()
         if not title or not task or not criteria: raise ValueError("Each step needs title, task and acceptance criteria")
+        kind=step.get("output_kind","auto")
+        if kind not in ("auto","text","files","image"):raise ValueError("Invalid step output_kind")
+        outputs=deliverables.expectations(step.get("outputs",[]))
+        if kind=="text" and outputs:raise ValueError("A text-only step cannot declare output files")
         result.append({"id":sid,"agent_id":aid,"title":title[:150],"task":task[:4000],
+                       "output_kind":kind,"outputs":outputs,
                        "criteria":criteria[:2000],"depends_on":list(dict.fromkeys(deps)),
                        "status":"pending","attempts":[]})
         seen.add(sid)
     return result
+
+def step_contracts(state,env):
+    """Fill explicit contracts and migrate old plans without asking the model again."""
+    steps=state["steps"]
+    if not steps:return
+    agents=state["agents"]
+    def permissions(step):
+        return set(project_env.allowed(env,json.loads(agents[str(step["agent_id"])]["tools"])))
+    for step in steps:
+        kind=step.get("output_kind","auto");outputs=step.setdefault("outputs",[])
+        if kind=="auto":
+            perms=permissions(step)
+            if "image_generation" in perms:
+                kind="image"
+            elif outputs:
+                kind="files"
+            elif env["profile"]=="design" and "write" in perms:
+                agent=agents[str(step["agent_id"])]
+                if "inkscape" in perms or re.search(r"designer|illustrator|artist|дизайнер|художник",agent["name"]+" "+agent["role"],re.I):
+                    kind="files"
+        if kind=="files" and ("image_generation" in permissions(step) or any(p.lower().endswith(deliverables.RASTER_EXTENSIONS) for p in outputs)):
+            kind="image"
+        step["output_kind"]=kind
+    # Old plans specified only final paths. Route them to the stage that can
+    # produce them, never to a later text-only summary.
+    assigned={p for step in steps for p in step["outputs"]}
+    for path in state.get("expected_outputs",[]):
+        if path in assigned:continue
+        raster=path.lower().endswith(deliverables.RASTER_EXTENSIONS)
+        candidates=[x for x in steps if x["output_kind"]=="image"] if raster else [
+            x for x in steps if x["output_kind"]=="files"]
+        if not candidates:candidates=[x for x in steps if x["output_kind"]!="text" and "write" in permissions(x)]
+        if not candidates:candidates=[steps[-1]]
+        target=candidates[-1];target["outputs"].append(path)
+        if target["output_kind"] in ("text","auto"):target["output_kind"]="image" if raster else "files"
+        assigned.add(path)
+
+def stage_check(api,task,step,current):
+    kind=step.get("output_kind","auto")
+    if kind not in ("files","image"):return [],[],[]
+    items=deliverables.stage_outputs(api,task,step["agent_id"],current.get("artifact_after",0))
+    missing=deliverables.stage_missing(items,step["outputs"],kind)
+    # Only actual readable pixels from this step. No user references or old
+    # task exports may stand in for the designer's result.
+    visuals=[]
+    if kind=="image" or any(f["name"].lower().endswith(deliverables.RASTER_EXTENSIONS) for f in items):
+        visuals=image_adapter.visual_outputs(api,task["project_id"],task["id"],items=items)
+        names={name for name,_ in visuals}
+        expected_images=[p for p in step["outputs"] if p.lower().endswith(deliverables.RASTER_EXTENSIONS)]
+        missing.extend(p+" (unreadable image)" for p in expected_images if p not in names and p not in missing)
+        if kind=="image" and not visuals and not missing:missing.append("readable PNG/JPEG image")
+    return items,list(dict.fromkeys(missing)),visuals
+
+
+def reopen_missing_stages(api,task,state):
+    invalid=set()
+    for step in state["steps"]:
+        attempts=step["attempts"]
+        if not attempts:continue
+        current=attempts[-1]
+        lost=[]
+        # Legacy passes had no evidence record. Modern stages were already
+        # checked at handoff; later steps may legitimately revise their files.
+        if step["status"]=="pass" and "verified_outputs" not in current:
+            items,lost,_=stage_check(api,task,step,current)
+            if not lost:current["verified_outputs"]=[f["name"] for f in items]
+        upstream=any(dep in invalid for dep in step["depends_on"])
+        if lost or upstream:
+            invalid.add(step["id"])
+            if current.get("review"):current.setdefault("review_history",[]).append(current["review"])
+            current["review"]={"verdict":"FAIL","code":"missing_outputs" if lost else "dependency_changed",
+                "feedback":deliverables.feedback(lost) if lost else "An upstream output was missing or invalidated. Wait for the repaired dependency and complete this stage again."}
+            step["status"]="fail"
+            api.log(task["id"],"Reopening "+step["id"]+": "+current["review"]["feedback"][:1000],"output_check",step["agent_id"])
+    return bool(invalid)
+
 
 def review_validate(text):
     result=parse_json(text)
@@ -346,7 +427,7 @@ def run(api,tid):
             if step["attempts"]:
                 last=step["attempts"][-1]
                 if last.get("work"): parts.append(last["work"])
-                if last.get("review"): parts.append("**QA "+last["review"]["verdict"]+":** "+last["review"]["feedback"])
+                if last.get("review"): parts.append(("**Output validation:** " if last["review"].get("code")=="missing_outputs" else "**QA "+last["review"]["verdict"]+":** ")+last["review"]["feedback"])
         return "\n\n".join(parts)
     try:
         api.log(tid,"Workflow started","task_start",leader["id"])
@@ -369,8 +450,8 @@ def run(api,tid):
             context="\n".join(f"Previous request: {x['prompt'][:1000]}\nResult: {x['result'][:2000]}" for x in reversed(history))[:6000]
             prompt=("Plan 1–6 ordered tasks for the requested project.\nProject: "+project["name"]+" "+project["description"]+"\nRecent completed chat:\n"+context+
                     "\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+"\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
-                    '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","depends_on":[]}]}'
-                    "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. Assign file-producing steps to agents with appropriate permissions. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
+                    '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","output_kind":"files","outputs":["deliverables/file.svg"],"depends_on":[]}]}'
+                    "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. For each step set output_kind to text (concept/brief only, no files), files (actual saved files), or image (actual raster output from a tool), and outputs to exact paths produced by THIS step. Assign all final paths to the actual producing steps. Assign file-producing steps to agents with appropriate permissions. Image Artist must call generate_image and produce a real PNG, not merely a prompt or description. Vector Designer must create actual editable files. Never ask QA to inspect files on concept-only steps. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
             prompt+=workspace.context_prompt(task)
             if task["output_mode"]=="files":prompt+="\nUser explicitly requires actual output files."
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
@@ -384,9 +465,19 @@ def run(api,tid):
                     required=parsed.get("requires_files",False)
                     if not isinstance(required,bool):raise ValueError("requires_files must be boolean")
                     state["steps"]=steps;state["expected_outputs"]=expected;state["requires_files"]=required or bool(expected)
+                    step_contracts(state,env)
+                    if state["requires_files"] or task["output_mode"]=="files":
+                        if all(x["output_kind"]=="text" for x in steps):raise ValueError("File request needs a production step, not only text concepts")
+                    for x in steps:
+                        perms=set(project_env.allowed(env,json.loads(allowed[x["agent_id"]]["tools"])))
+                        if x["output_kind"]=="image" and not ({"image_generation","inkscape"}&perms):
+                            raise ValueError("Image step needs an executor with image generation/export permission")
+                        if x["output_kind"]=="files" and not ({"write","inkscape","godot","image_generation"}&perms):
+                            raise ValueError("File step needs an executor with file production permission")
                     workspace.auto_title(api,tid,parsed.get("title") or steps[0]["title"])
                     break
                 except (ValueError,TypeError,KeyError) as e:
+                    state["steps"]=[];state.pop("expected_outputs",None);state.pop("requires_files",None)
                     if attempt: raise ValueError("Invalid plan: "+str(e))
                     prompt += "\nYour previous plan was invalid: "+str(e)+". Return corrected JSON."
             state["phase"]="execution"
@@ -397,6 +488,7 @@ def run(api,tid):
                 save("waiting_approval"); return
         if cfg["approval"] and not state["approved"]:
             save("waiting_approval"); return
+        step_contracts(state,env);reopen_missing_stages(api,task,state);save()
         reviewer=agents[str(cfg["reviewer_id"])]
         for step in state["steps"]:
             if step["status"]=="pass": continue
@@ -410,7 +502,7 @@ def run(api,tid):
                 if not attempts or attempts[-1].get("review"):
                     if len(attempts)>=cfg["max_rounds"]:
                         state["phase"]="needs_review"; state["attention"]="round_limit"; save("needs_review",report()); return
-                    attempts.append({"work":"","review":None})
+                    attempts.append({"work":"","review":None,"artifact_after":api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"]})
                 current=attempts[-1]
                 if not current["work"]:
                     step["status"]="working"; save()
@@ -428,28 +520,46 @@ def run(api,tid):
                         if len(prior)>prior_limit: prior_text+="\n[Previous result is longer than context allowance; the rest is not shown.]"
                         prompt+=f"\nRevise previous result:\n{prior_text}\nQA feedback:\n{fixes[:4000]}"
                     prompt+=workspace.context_prompt(task)[:max(1000,min(6000,agents[str(step["agent_id"])]["context"]//2))]
-                    if state.get("expected_outputs"):prompt+="\nFinal expected output paths (produce the ones assigned to your stage): "+", ".join(state["expected_outputs"])
-                    if task["output_mode"]=="files" or state.get("requires_files"):prompt+="\nActual file creation is required. Report concrete saved paths."
+                    if step["outputs"]:prompt+="\nRequired paths produced by THIS step: "+", ".join(step["outputs"])
+                    if step["output_kind"] in ("files","image"):prompt+="\nActual file creation is required at THIS step. Use the available file creation/export tools, wait for their success, then report concrete saved paths. A textual promise is not an output."
+                    if step["output_kind"]=="image":prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
+                    elif step["output_kind"]=="text":prompt+="\nThis is a concept/text-only stage: do not claim that images or files have been produced; downstream stages create them."
+                    elif step is state["steps"][-1] and (task["output_mode"]=="files" or state.get("requires_files")):prompt+="\nActual file creation is required. Report concrete saved paths."
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
-                    sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
+                    sender=cfg["reviewer_id"] if len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed") else cfg["leader_id"]
                     api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
                     if cfg.get("require_godot"):prompt+="\nImplement the actual Godot project files using write_file. Inspect existing files first; keep the project runnable. Use godot_check after changes. Return a concise list of changed paths and limitations."
                     current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","research",*registry.permissions()))
                     step["status"]="reviewing"; save()
                     api.artifact(tid,f"step:{step['id']}:{len(attempts)}",step["id"]+f"-attempt-{len(attempts)}.md","deliverable",current["work"],step["agent_id"])
                 boundary()
+                items,absent,visuals=stage_check(api,task,step,current)
+                if step is state["steps"][-1]:
+                    absent=list(dict.fromkeys(absent+deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))))
+                if absent:
+                    feedback=deliverables.feedback(absent)
+                    if step["output_kind"]=="image":feedback+=" Use generate_image or an appropriate image export tool; do not return a prompt or a description instead."
+                    errors=[r for r in api.executions(tid,step["agent_id"]) if r["status"]=="error"]
+                    if errors:feedback+=" Latest recorded tool error: "+errors[-1]["output"][-1000:]
+                    current["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":feedback}
+                    step["status"]="fail"
+                    api.log(tid,f"Workflow {step['id']}: output validation blocked QA; "+feedback[:1000],"output_check",step["agent_id"])
+                    save()
+                    # A blocked visual/design stage gets bounded repair attempts
+                    # from the producer, not a pointless call to QA.
+                    if env["profile"]=="design" and len(attempts)<cfg["max_rounds"] and budget[0]>0:continue
+                    state["attention"]="missing_outputs";state["phase"]="needs_review"
+                    save("needs_review",report());return
+                current["verified_outputs"]=[f["name"] for f in items]
+                save()
                 api.log(tid,f"Workflow {step['id']}: independent QA","handoff",source=step["agent_id"],target=reviewer["id"])
                 qa_base=f"Request: {task['prompt'][:3000]}\nStep: {step['task']}\nCriteria: {step['criteria']}"
                 if task.get("context_snapshot"):qa_base+="\nPrior task context (excerpt): "+task["context_snapshot"][:2000]
-                if step is state["steps"][-1]:
-                    absent=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
-                    if absent:
-                        current["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":deliverables.feedback(absent)}
-                        step["status"]="fail";state["attention"]="missing_outputs";state["phase"]="needs_review"
-                        save("needs_review",report());return
-                    verified=[x["name"] for x in deliverables.collect(api,task["project_id"],tid) if x["verified"]]
-                    if verified:qa_base+="\nPlatform-verified task output files: "+", ".join(verified)[:3000]
+                if items:qa_base+="\nPlatform-verified actual output files produced by this step: "+", ".join(current["verified_outputs"])[:3000]+". Inspect only these paths; do not invent other files."
+                elif step["output_kind"]=="text":qa_base+="\nThis is a concept/text-only stage. Review the text and criteria only; no file or image is expected until a later production step. Do not review nonexistent files or reject this stage for missing downstream outputs."
+                else:qa_base+="\nNo actual output files were verified for this step. Review only the text evidence; do not claim to inspect nonexistent files."
+
                 if step.get("continuation_note"):qa_base+="\nUser clarification: "+step["continuation_note"]
                 if cfg.get("require_godot"):
                     if "execution_review" not in current:
@@ -493,12 +603,13 @@ def run(api,tid):
                     else: qa_base+="\nVerified runner result: "+check["feedback"]
                 if current.get("review") is None and not cfg.get("require_tests") and not cfg.get("require_godot"):
                     review_perms=registry.review_permissions(env)&set(json.loads(reviewer["tools"]))
-                    if review_perms and "adapter_review" not in current:
+                    if review_perms and (items or step["output_kind"]=="auto" and env["profile"]!="design") and "adapter_review" not in current:
                         current["adapter_review"]=text_agent(reviewer,qa_base+"\nExecutor report: "+current["work"][:5000]+"\nInspect actual relevant project files with read-only adapter tools where applicable. Use recorded evidence. Do not invent visual assessment or modify files.",("read","list",*review_perms))
                         save()
                     if current.get("adapter_review"):qa_base+="\nIndependent technical inspection: "+current["adapter_review"][:4000]
-                if current.get("review") is None and "image_generation" in env["capabilities"] and step is state["steps"][-1]:
-                    visuals=image_adapter.visual_outputs(api,task["project_id"],tid)
+                if current.get("review") is None and "image_generation" in env["capabilities"] and step["output_kind"]!="text":
+                    # Legacy untyped final steps retain the old visual review behavior.
+                    if step["output_kind"]=="auto" and step is state["steps"][-1]:visuals=image_adapter.visual_outputs(api,task["project_id"],tid)
                     if visuals:
                         if not attachments.vision(api,reviewer["model"]):
                             current["review"]={"verdict":"FAIL","code":"user_action","feedback":"Raster output exists, but the configured QA model has no confirmed vision capability. Select a local vision QA model and restart or create a follow-up; inspect the saved image yourself in the meantime."}
@@ -587,6 +698,8 @@ def run(api,tid):
                     current["review"]=None;step["status"]="reviewing"
                     raise api.ContextOverflow("QA evidence exceeds the configured context. Increase QA context in Team settings, then Continue. Completed work is preserved.")
                 boundary() if step["status"]!="pass" else None
+        if reopen_missing_stages(api,task,state):
+            state["attention"]="missing_outputs";state["phase"]="needs_review";save("needs_review",report());return
         absent=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
         if absent:
             last=state["steps"][-1];attempt=last["attempts"][-1]

@@ -58,7 +58,7 @@ def textual_file_valid(name,content):
 
 def collect(api,pid,tid):
     api.one("select id from tasks where project_id=? and id=? and status<>'deleted'",(pid,tid))
-    rows=api.rows("select id,key,name,kind,content,length(cast(content as blob)) size from artifacts where task_id=? and (kind in ('file','export') or key like 'saved:%') order by id desc limit ?",(tid,MAX_FILES))
+    rows=api.rows("select id,key,name,kind,content,agent_id,length(cast(content as blob)) size from artifacts where task_id=? and (kind in ('file','export') or key like 'saved:%') order by id desc limit ?",(tid,MAX_FILES))
     found={}
     for a in rows:
         if a["kind"]=="file":
@@ -69,7 +69,7 @@ def collect(api,pid,tid):
             # A saved text snapshot is always downloadable; live file is verified against it.
             try:live=bool(p and p.stat().st_size==a["size"] and p.read_bytes()==a["content"].encode() and textual_file_valid(name,a["content"]))
             except OSError:live=False
-            found[key]={"name":name,"kind":"project","size":a["size"],"available":a["size"]>0,"verified":live,"artifact_id":a["id"],"path":name}
+            found[key]={"name":name,"kind":"project","size":a["size"],"available":a["size"]>0,"verified":live,"artifact_id":a["id"],"record_id":a["id"],"agent_id":a["agent_id"],"path":name}
         elif a["kind"]=="export":
             try:items=json.loads(a["content"])
             except (TypeError,ValueError):continue
@@ -81,15 +81,30 @@ def collect(api,pid,tid):
                 p=project_path(api,pid,name)
                 try:valid=bool(p and p.stat().st_size==f.get("size") and (not f.get("sha256") or hashlib.sha256(p.read_bytes()).hexdigest()==f["sha256"]))
                 except OSError:valid=False
-                found[key]={"name":name,"kind":"export","path":name,"size":f.get("size",0),"available":valid,"verified":valid,"width":f.get("width"),"height":f.get("height")}
+                found[key]={"name":name,"kind":"export","path":name,"size":f.get("size",0),"available":valid,"verified":valid,"width":f.get("width"),"height":f.get("height"),"record_id":a["id"],"agent_id":a["agent_id"],"adapter":f.get("adapter")}
         else:
             key=("artifact",a["name"])
             if key not in found:
-                found[key]={"name":a["name"],"kind":"artifact","size":a["size"],"available":a["size"]>0,"verified":textual_file_valid(a["name"],a["content"]),"artifact_id":a["id"]}
+                found[key]={"name":a["name"],"kind":"artifact","size":a["size"],"available":a["size"]>0,"verified":textual_file_valid(a["name"],a["content"]),"artifact_id":a["id"],"record_id":a["id"],"agent_id":a["agent_id"]}
     for b in api.rows("select id,filename,file_key,size from game_builds where task_id=? and project_id=? order by id desc",(tid,pid)):
         p=build_path(api,pid,b["file_key"]);ok=bool(p and p.stat().st_size==b["size"])
         found[("build",b["id"]) ]={"name":b["filename"],"kind":"build","size":b["size"],"available":ok,"verified":ok,"build_id":b["id"]}
     return list(found.values())
+
+RASTER_EXTENSIONS=(".png",".jpg",".jpeg")
+def stage_outputs(api,task,agent_id,after=0):
+    """Only live, verified files recorded by this executor in this attempt."""
+    return [f for f in collect(api,task["project_id"],task["id"])
+            if f["verified"] and f.get("agent_id")==agent_id and f.get("record_id",0)>after]
+
+def stage_missing(items,expected,kind):
+    names={f["name"] for f in items}
+    absent=[p for p in expected if p not in names]
+    if kind=="image" and not any(f["kind"]=="export" and f["name"].lower().endswith(RASTER_EXTENSIONS) for f in items):
+        absent.append("actual PNG/JPEG image produced by an image/export tool")
+    elif kind=="files" and not items and not absent:
+        absent.append("at least one actual output file")
+    return absent
 
 def missing(api,task,expected=(),require=False):
     items=collect(api,task["project_id"],task["id"])
