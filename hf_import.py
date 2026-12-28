@@ -39,7 +39,11 @@ def manifest_for(obj,index):
         filename=parts[-1]
         is_weight=filename.endswith(".safetensors")
         if is_weight and re.search(r"\.(fp16|bf16|fp32|non_ema|ema)\.",filename):continue
-        if not is_weight and not filename.endswith((".json",".txt",".model",".tiktoken")):continue
+        # FLUX Klein's Qwen tokenizer ships its chat template separately.
+        # This one data-only template is needed for apply_chat_template. Do not
+        # accept arbitrary templates or executable code from model repositories.
+        chat_template=index["_class_name"]=="Flux2KleinPipeline" and name=="tokenizer/chat_template.jinja"
+        if not is_weight and not chat_template and not filename.endswith((".json",".txt",".model",".tiktoken")):continue
         lfs=s.get("lfs") or {};size=lfs.get("size",s.get("size"));sha=lfs.get("sha256","");blob=s.get("blobId","")
         if not isinstance(size,int) or size<1 or size>40*GIB:raise ValueError("Missing or invalid file size: "+name)
         if is_weight and not re.fullmatch(r"[a-f0-9]{64}",sha):raise ValueError("Missing checkpoint SHA-256: "+name)
@@ -49,6 +53,10 @@ def manifest_for(obj,index):
     required={"vae","text_encoder","transformer" if index["_class_name"] in ("ZImagePipeline","Krea2Pipeline","Flux2KleinPipeline") else "unet"}
     if index.get("text_encoder_2") not in (None,[None,None]):required.add("text_encoder_2")
     if not required.issubset(weights) or not any(f["name"]=="model_index.json" for f in files):raise ValueError("Repository does not contain a complete supported unquantized safetensors pipeline")
+    if index["_class_name"]=="Flux2KleinPipeline":
+        template=next((f for f in files if f["name"]=="tokenizer/chat_template.jinja"),None)
+        if index.get("is_distilled") is not True or not template or template["size"]>64*1024 or not (template["sha256"] or template["blob"]):
+            raise ValueError("FLUX.2 Klein 4B requires the official distilled config and checksum-verified tokenizer chat template")
     if len(files)>300 or sum(f["size"] for f in files)>100*GIB:raise ValueError("Pipeline exceeds managed download limits")
     return files,weights
 

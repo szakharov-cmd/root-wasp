@@ -28,7 +28,7 @@ def number(args,key,default,low,high,integer=False):
     if isinstance(x,bool) or not isinstance(x,(int,float)) or not low<=x<=high or (integer and not isinstance(x,int)):raise ValueError("Invalid "+key)
     return x
 
-def parameters(checkpoint,args,reference=False,performance=None):
+def parameters(checkpoint,args,reference=False,performance=None,family=""):
     prompt=args.get("prompt");negative=args.get("negative","")
     if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>4000 or not isinstance(negative,str) or len(negative)>2000:raise ValueError("Invalid image prompt")
     mode=(performance or {}).get("mode","balanced")
@@ -36,8 +36,10 @@ def parameters(checkpoint,args,reference=False,performance=None):
     w=number(args,"width",default,256,1536,True);h=number(args,"height",default,256,1536,True)
     if w%64 or h%64 or w*h>1572864:raise ValueError("Dimensions must be multiples of 64, at most 1.5 Mi pixels")
     if mode=="background" and w*h>768*768:raise ValueError("Background performance mode limits image area to 768 x 768 pixels. Request smaller dimensions or change System performance mode; output was not resized.")
+    flux=family=="pipeline:Flux2KleinPipeline"
+    turbo=family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline")
     return {"width":w,"height":h,"seed":number(args,"seed",secrets.randbits(32),0,4294967295,True),
-            "steps":number(args,"steps",26,8,50,True),"cfg":number(args,"cfg",6,1,12),
+            "steps":number(args,"steps",4 if flux else 26,4 if flux else 8,50,True),"cfg":number(args,"cfg",1 if flux else 6,0 if turbo else 1,12),
             "denoise":number(args,"denoise",.65,.15,.95) if reference else 1.0,
             "checkpoint":checkpoint,"prompt":prompt,"negative":negative}
 
@@ -97,7 +99,7 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
         if reference:attachments.dimensions(reference)
         if reference and family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline"):raise ValueError("This pipeline currently supports text-to-image only; use a SD/SDXL model for img2img")
         performance=runtime_policy.get(api)
-        meta=parameters(record["filename"],args,bool(reference),performance)
+        meta=parameters(record["filename"],args,bool(reference),performance,family)
         if family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline") and "turbo" in record["repo"].lower():
             meta["steps"]=9 if family=="pipeline:ZImagePipeline" else 8
             meta["cfg"]=0.0

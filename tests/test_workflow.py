@@ -94,7 +94,7 @@ class WorkflowTests(unittest.TestCase):
         state["agents"][str(aid)]=server.one("select * from agents where id=?",(aid,))
         server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
         good='{"verdict":"PASS","feedback":"checked"}'
-        with self.fake_model([json.dumps(plan),"concept",good,record,good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+        with self.fake_model([json.dumps(plan),"concept",good,record,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
             workflow.run(server,tid)
         self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
         self.assertIn("DIRECT DESIGN MODE",self.requests[0]["messages"][-1]["content"])
@@ -102,6 +102,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("DIRECT MODE",self.requests[3]["messages"][0]["content"])
         self.assertIn("legibility",self.requests[4]["messages"][-1]["content"])
         self.assertNotIn("Background artwork only",self.requests[4]["messages"][-1]["content"])
+        self.assertIn("Final visual QA",self.state(tid)["steps"][1]["attempts"][0]["review"]["feedback"])
 
     def test_performance_mode_persists_and_explicit_large_image_is_not_resized(self):
         import runtime_policy

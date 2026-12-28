@@ -45,12 +45,11 @@ def generate_once(spec,force_sequential=False):
         pipe.scheduler=EulerDiscreteScheduler.from_config(pipe.scheduler.config)
     policy=req.get("performance",{})
     sequential=force_sequential
-    model=getattr(pipe,"transformer",None)
-    if model is None:model=getattr(pipe,"unet",None)
-    if model is not None:
-        largest=sum(p.numel()*p.element_size() for p in model.parameters())
+    components=[getattr(pipe,name,None) for name in ("transformer","unet","text_encoder","text_encoder_2","vae")]
+    sizes=[sum(p.numel()*p.element_size() for p in module.parameters()) for module in components if module is not None and hasattr(module,"parameters")]
+    if sizes:
         free,_=torch.cuda.mem_get_info()
-        sequential=sequential or free<largest+policy.get("reserve_bytes",3*1024**3)
+        sequential=sequential or free<max(sizes)+policy.get("reserve_bytes",3*1024**3)
     if policy.get("mode")=="background":sequential=True
     if sequential:pipe.enable_sequential_cpu_offload()
     else:pipe.enable_model_cpu_offload()

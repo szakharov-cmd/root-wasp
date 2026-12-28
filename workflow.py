@@ -648,8 +648,11 @@ def run(api,tid):
     def text_agent(agent,prompt,allow,history=False):
         boundary()
         a=limited_agent(agent,allow)
-        if state.get("environment",{}).get("design_mode")=="direct" and "image_generation" in json.loads(a["tools"]):
-            a={**a,"prompt":a["prompt"]+"\nDIRECT MODE overrides old background-only instructions: generate the finished artwork including requested final lettering in the actual PNG. Do not leave text for a later agent."}
+        if "image_generation" in json.loads(a["tools"]):
+            if state.get("environment",{}).get("design_mode")=="direct":
+                a={**a,"prompt":a["prompt"]+"\nDIRECT MODE overrides old background-only instructions: generate the finished artwork including requested final lettering in the actual PNG. Do not leave text for a later agent."}
+            elif any(x["agent_id"]==agent["id"] and x["status"]=="working" and background_stage(state,x) for x in state["steps"]):
+                a={**a,"prompt":a["prompt"]+"\nEDITABLE LAYOUT MODE overrides direct generation instructions for this background: create artwork without any final lettering. The downstream layout specialist adds exact text."}
         return api.run_agent(a,prompt,tid,budget=budget,
                              meter=meter,deadline=deadline,history_enabled=history,**({"reference_pixels":False} if agent["id"]==cfg["reviewer_id"] else {}))
     def report():
@@ -953,10 +956,11 @@ def run(api,tid):
                             if v["verdict"]!="PASS":current["review"]={**v,"feedback":"Visual QA: "+v["feedback"]}
                             else:
                                 qa_base+="\nRecorded visual QA of "+", ".join(v["images"])+": "+v["feedback"][:2500]
-                                if layout_later:
-                                    # File validation and actual pixel review are sufficient for this
-                                    # intermediate asset. Never ask a global text QA to judge final type.
-                                    current["review"]={**v,"feedback":"Background visual QA: "+v["feedback"]}
+                                direct_pixels=direct_design and step["output_kind"]=="image" and items and all(f["name"] in v["images"] for f in items)
+                                if layout_later or direct_pixels:
+                                    # A verified raster deliverable is judged on actual pixels.
+                                    # Do not let a second text-only QA invent visual defects.
+                                    current["review"]={**v,"feedback":("Background visual QA: " if layout_later else "Final visual QA: ")+v["feedback"]}
                 if current.get("review") is None:
                     # Reserve room for reviewer instructions, response and JSON overhead.
                     # This is intentionally a conservative character estimate, not an
