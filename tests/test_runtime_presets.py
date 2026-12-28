@@ -26,7 +26,7 @@ class RuntimePresetTests(unittest.TestCase):
             ("general",None,["Coordinator","Analyst","Assistant","QA"]),
             ("python",None,["Lead","Architect","Developer","QA"]),
             ("godot",None,["Producer","Game Designer","Game Developer","QA"]),
-            ("design",None,["Art Director","Image Artist","Vector Designer","Visual QA"]),
+            ("design",None,["Art Director","Image Artist","Layout Designer","Vector Designer","Visual QA"]),
             ("custom",["python","image_generation"],["Lead","Architect","Developer","Image Artist","QA"])]:
             pid=self.project(profile,caps)
             with patch.object(server,"models",return_value={"models":[{"name":"local"},{"name":"vision"}]}),patch.object(attachments,"vision",return_value=True):

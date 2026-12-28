@@ -154,11 +154,9 @@ def catalog(api,ollama=None,hw=None):
     for r in image_records(api):
         present=image_installed(api,r);estimate=max(8*1024**3,r["size"]+3*1024**3)
         if r["family"].startswith("pipeline:"):
-            parts={}
-            for f in json.loads(r["manifest"]):
-                if f["name"].endswith(".safetensors"):
-                    part=f["name"].split("/")[0];parts[part]=parts.get(part,0)+f["size"]
-            estimate=max(parts.values(),default=r["size"])+3*1024**3
+            import hf_import
+            profile=hf_import.memory_profile(r["repo"],r["family"].split(":",1)[1],json.loads(r["manifest"]))
+            estimate=profile["estimate"]
         state="likely" if supported and gpu>=estimate else "tight" if supported else "unknown"
         items.append({"id":r["id"],"name":r["name"],"provider":"image_generation","kind":"image","installed":present,"ready":present and ready and supported_family(r["family"]) and (not r["family"].startswith("pipeline:") or runtime.modern_installed(api.ROOT/".rootwasp/image-runtime")),"size":r["size"],"tags":sorted(set(["visual","image-generation","text-to-image",*(["image-to-image"] if r["family"] in ("SDXL","SD1","pipeline:StableDiffusionPipeline","pipeline:StableDiffusionXLPipeline") else []),*labels.get(r["id"],[])])),"manual_tags":labels.get(r["id"],[]),"source":"Hugging Face","repo":r["repo"],"family":r["family"],"architecture_supported":supported_family(r["family"]),"registered":r["id"]!=BASE_ID,"compat":{"status":state,"estimate":estimate,"reason":"Estimated total VRAM; Linux NVIDIA required"},"supported":supported and supported_family(r["family"])})
     return {"models":items,"job":job(api),"image_job":runtime.job(api),"tags":list(TAGS),"image_runtime":{"installed":ready,"running":bool(runtime.process(api)),"job":runtime.job(api),"legacy":runtime.legacy_info(api),"log":runtime.tail((api.ROOT/".rootwasp/image-runtime/install.log"))}}
@@ -318,7 +316,9 @@ def action(api,data):
         if data.get("confirm") is not True:raise ValueError("Confirm pipeline download")
         root,models_dir=runtime.paths(api)
         if shutil.disk_usage(api.DATA).free<plan["size"]+1024**3:raise ValueError("Not enough disk space for the pipeline")
-        if not runtime.installed(root) and shutil.disk_usage(api.ROOT).free<22*1024**3:raise ValueError("At least 22 GiB free disk space required for the image runtime")
+        if not runtime.installed(root):
+            if shutil.disk_usage(api.ROOT).free<22*1024**3:raise ValueError("At least 22 GiB free disk space required for the image runtime")
+            if api.ROOT.stat().st_dev==api.DATA.stat().st_dev and shutil.disk_usage(api.DATA).free<plan["size"]+23*1024**3:raise ValueError("Not enough shared disk space for both the model and image runtime")
         if not runtime.supported(api)[0]:raise ValueError("Linux x86_64 with NVIDIA required")
         import hashlib
         digest=hashlib.sha256((plan["repo"]+"@"+plan["revision"]).encode()).hexdigest()
@@ -367,8 +367,8 @@ def action(api,data):
             if not supported_family(r["family"]):raise ValueError("Unsupported checkpoint architecture")
             if r["family"].startswith("pipeline:"):
                 import hf_import
-                hw=api.hardware();gpu=max((g["total"] for g in hw.get("gpus",[])),default=0);ram=hw.get("ram_available",0)
-                if not image_installed(api,r) and r["size"]+3*1024**3>ram:raise ValueError("Pipeline exceeds estimated available RAM")
+                profile=hf_import.memory_profile(r["repo"],r["family"].split(":",1)[1],json.loads(r["manifest"]))
+                if not image_installed(api,r) and not hf_import.hardware_ok(profile,api.hardware()):raise ValueError("Pipeline exceeds estimated available RAM/VRAM")
                 def fn():
                     runtime.ensure_modern(api);hf_import.download(api,r,json.loads(r["manifest"]))
             else:fn=(lambda:runtime.download_model(api)) if r["id"]==BASE_ID else (lambda:download_image(api,r))

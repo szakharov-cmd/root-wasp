@@ -42,7 +42,7 @@ def infer(c,p):
     caps=[]
     if "execute" in tools or (team and team["require_tests"]):caps.append("python")
     if "godot" in tools or (team and team["require_godot"]) or (p["repo"] and (pathlib.Path(p["repo"])/"project.godot").is_file()):caps.append("godot")
-    if "inkscape" in tools:caps.append("design")
+    if {"inkscape","layout"}&tools:caps.append("design")
     if "image_generation" in tools:caps.append("image_generation")
     return normalize({"profile":caps[0] if len(caps)==1 and caps[0] in PROFILES else "custom" if caps else "general","capabilities":caps})
 
@@ -109,7 +109,7 @@ def scaffold_extras(dest,config):
         for folder in ("assets","deliverables"):
             (dest/folder).mkdir(exist_ok=True)
             (dest/folder/"README.md").write_text("# "+folder+"\n")
-        (dest/"brief.md").write_text("# Design brief\n\n## Goal\n\n## Requirements\n\n## Deliverables\n")
+        (dest/"brief.md").write_text("# Design brief\n\n## Goal\n\n## Requirements\n\n## Deliverables\n\nFor artwork with exact typography: retain a text-free PNG in assets/, compose editable text in a self-contained SVG in deliverables/, and export PNG/PDF only when required. Never generate final lettering as image pixels.\n")
 
 def init_workspace(api,pid):
     config=get(api,pid)

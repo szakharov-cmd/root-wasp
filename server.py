@@ -577,14 +577,15 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
     visual=attachments.vision(api,qa_model)
     image_default=model_catalog.default_image(api)
     roles=[
-        ("Art Director","Design lead","Plan the visual direction and acceptance criteria. For illustration, game assets and photorealistic design assign the Image Artist; for truly editable vectors assign Vector Designer. Do not substitute primitive SVG for artwork or flatten a task requiring editable vectors. Plan exact output names.",["read","list"]),
-        ("Image Artist","Generative visual artist","Use generate_image for actual raster art. Develop detailed English prompts, composition, palette, lighting and materials. Use references or prior output for img2img revisions; report actual paths and seed.",["read","list","write","image_generation"]),
+        ("Art Director","Design lead","Plan visual direction and acceptance criteria. For artwork use Image Artist. For posters, covers, banners or designs with required typography, plan a genuine text-free background PNG from Image Artist, then Layout Designer with a dependency on that PNG to compose editable exact text, then export/completion as requested. For true vectors use Vector Designer. Do not substitute primitive SVG for artwork. Plan exact per-stage paths and separate image and typography criteria.",["read","list"]),
+        ("Image Artist","Generative visual artist","Use generate_image for actual raster art. Develop detailed English prompts, composition, palette, lighting and materials. If the brief requires text, generate a clean background with readable negative space, NO letters, watermarks or pseudo-text; Layout Designer adds exact typography later. Use references or prior output for supported img2img revisions; report actual paths and seed.",["read","list","write","image_generation"]),
+        ("Layout Designer","Typography and composition","Use compose_layout with the actual prior background PNG/JPEG to create editable SVG text layers. Preserve every requested letter, punctuation, and case, including Cyrillic; choose coordinates, size, anchor, color and font for legibility. Never ask an image model to write the final text. Inspect actual layers and export PNG/PDF with inkscape_export if required. Return the actual SVG and export paths, not a description.",["read","list","write","layout","inkscape"]),
         ("Vector Designer","Editable graphics and export","Create original structured editable SVG, typography/layout and true vector deliverables. Use Inkscape for technical inspection/export; do not claim a raster is vector artwork.",["read","list","write","inkscape"]),
-        ("Visual QA","Independent visual and technical reviewer","Assess actual supplied image pixels for brief, composition, legibility, visual coherence, unwanted artifacts and reference fidelity. Review technical SVG evidence separately. Never claim to see images not supplied. Return specific actionable feedback.",["read","list","inkscape"]),
+        ("Visual QA","Independent visual and technical reviewer","Assess actual supplied image pixels for brief, composition, legibility, visual coherence, unwanted artifacts and reference fidelity. If reviewing a text-free background, do not demand final typography. Use inspect_layout to verify actual editable text including exact spelling, case and punctuation against the request, separately from visual evidence. Never claim to see images not supplied. Return specific actionable feedback.",["read","list","inkscape","layout"]),
     ]
     existing=rows("select * from agents where project_id=?",(pid,))
     if existing:
-        if not upgrade:raise ValueError("Project already has agents; use Add Image Artist")
+        if not upgrade:raise ValueError("Project already has agents; use Upgrade design team")
         cfg=workflow.team(api,pid)
         if not cfg or not cfg["reviewer_id"]:raise ValueError("Configure a leader and QA before adding the specialist")
         with db() as c:
@@ -594,13 +595,22 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
             else:
                 r=roles[1]
                 aid=c.execute("insert into agents(project_id,name,role,model,prompt,tools,image_model) values(?,?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]),image_default)).lastrowid
-            c.execute("update agents set model=? where project_id=? and id=?",(qa_model,pid,cfg["reviewer_id"]))
-        return {"agents":[aid],"vision_qa":visual,"upgraded":True}
+            layout=next((x for x in existing if {"layout","write"}.issubset(json.loads(x["tools"])) and x["id"] not in (cfg["leader_id"],cfg["reviewer_id"])),None)
+            if layout:lid=layout["id"]
+            else:
+                r=roles[2]
+                lid=c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]))).lastrowid
+            qa=next(x for x in existing if x["id"]==cfg["reviewer_id"])
+            qa_tools=json.loads(qa["tools"])
+            if "layout" not in qa_tools:qa_tools.append("layout")
+            if "read" not in qa_tools:qa_tools.append("read")
+            c.execute("update agents set model=?,tools=? where project_id=? and id=?",(qa_model,json.dumps(qa_tools),pid,cfg["reviewer_id"]))
+        return {"agents":[aid,lid],"vision_qa":visual,"upgraded":True}
     with db() as c:
         c.execute("begin immediate")
         if c.execute("select 1 from agents where project_id=?",(pid,)).fetchone():raise ValueError("Project already has agents")
-        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools,image_model) values(?,?,?,?,?,?,?)",(pid,*r[:2],qa_model if i==3 else model,r[2],json.dumps(r[3]),image_default if i==1 else "")).lastrowid for i,r in enumerate(roles)]
-        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=0,require_godot=0",(pid,ids[0],ids[3],3,48,60,1))
+        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools,image_model) values(?,?,?,?,?,?,?)",(pid,*r[:2],qa_model if i==len(roles)-1 else model,r[2],json.dumps(r[3]),image_default if i==1 else "")).lastrowid for i,r in enumerate(roles)]
+        c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=0,require_godot=0",(pid,ids[0],ids[-1],3,48,60,1))
     return {"agents":ids,"vision_qa":visual}
 
 def start_game_job(pid,kind):
@@ -888,11 +898,17 @@ class Handler(BaseHTTPRequestHandler):
             if preview and not post:
                 pid,tid=map(int,preview.groups());api=sys.modules[__name__]
                 name=parse_qs(urlparse(self.path).query).get("path",[""])[0]
-                allowed=any(f.get("path")==name and f["kind"]=="export" and f["verified"] for f in deliverables.collect(api,pid,tid))
-                p=deliverables.project_path(api,pid,name) if allowed else None
+                item=next((f for f in deliverables.collect(api,pid,tid) if f.get("path")==name and f["kind"]=="export" and f["verified"]),None)
+                p=deliverables.project_path(api,pid,name) if item else None
                 if not p or p.stat().st_size>image_adapter.MAX_IMAGE:raise ValueError("Image preview unavailable")
-                raw=p.read_bytes();mime,_,_=attachments.dimensions(raw)
-                self.send_response(200);self.send_header("Content-Type",mime);self.send_header("Content-Length",str(len(raw)));self.send_header("X-Content-Type-Options","nosniff");self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(raw);return
+                if item.get("adapter")=="layout" and p.suffix.lower()==".svg":
+                    import vector_adapter
+                    raw,_=vector_adapter.svg_data(p);mime="image/svg+xml"
+                else:
+                    raw=p.read_bytes();mime,_,_=attachments.dimensions(raw)
+                self.send_response(200);self.send_header("Content-Type",mime);self.send_header("Content-Length",str(len(raw)));self.send_header("X-Content-Type-Options","nosniff");self.send_header("Cache-Control","no-store")
+                if mime=="image/svg+xml":self.send_header("Content-Security-Policy","sandbox; default-src 'none'; img-src data:")
+                self.end_headers();self.wfile.write(raw);return
             att=re.fullmatch(r"/api/projects/(\d+)/tasks/(\d+)/attachments/(\d+)",path)
             if att and not post:
                 pid,tid,aid=map(int,att.groups());obj=attachments.get(sys.modules[__name__],pid,tid,aid)

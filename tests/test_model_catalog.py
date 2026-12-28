@@ -87,6 +87,32 @@ class ModelCatalogTests(unittest.TestCase):
         catalog.action(server,{"action":"remove","id":rec["id"],"confirm":True})
         self.assertFalse(catalog.image_installed(server,rec))
 
+    def test_zimage_fp32_download_vs_bf16_runtime_memory(self):
+        import hf_import
+        g=1024**3
+        sizes={"transformer/diffusion_pytorch_model-00001-of-00003.safetensors":9_970_000_000,
+               "transformer/diffusion_pytorch_model-00002-of-00003.safetensors":9_970_000_000,
+               "transformer/diffusion_pytorch_model-00003-of-00003.safetensors":4_670_000_000,
+               "text_encoder/model.safetensors":8_050_000_000,
+               "vae/diffusion_pytorch_model.safetensors":168_000_000,"model_index.json":400}
+        obj={"sha":"a"*40,"siblings":[{"rfilename":name,"size":size,**({"lfs":{"sha256":"a"*64,"size":size}} if name.endswith(".safetensors") else {})} for name,size in sizes.items()]}
+        ix={"_class_name":"ZImagePipeline","transformer":["diffusers","ZImageTransformer2DModel"],"vae":["diffusers","AutoencoderKL"],"text_encoder":["transformers","Qwen3Model"]}
+        hw={"gpus":[{"total":int(15.93*g)}],"ram_available":int(25.2*g)}
+        def fetch(url,*a):return obj if "/api/models/" in url else ix
+        with patch.object(hf_import,"json_get",side_effect=fetch),patch.object(server,"hardware",return_value=hw):
+            plan=hf_import.inspect(server,"Tongyi-MAI/Z-Image-Turbo")
+            self.assertTrue(plan["supported"],plan)
+            self.assertGreater(plan["size"],30*g)
+            self.assertLess(plan["estimate"],15*g)
+            self.assertLess(plan["ram_estimate"],25.2*g)
+            self.assertEqual(plan["memory_mode"],"bf16_cpu_offload")
+            self.assertFalse(hf_import.inspect(server,"other/Z-Image-Turbo")["supported"])
+            self.assertFalse(hf_import.hardware_ok(plan,{"gpus":[{"total":8*g}],"ram_available":25*g}))
+            self.assertFalse(hf_import.hardware_ok(plan,{"gpus":[{"total":16*g}],"ram_available":18*g}))
+            # A pre-converted BF16 copy needs no special model identity rule.
+            bf=[{"name":name,"size":size//2 if name.startswith("transformer/") else size} for name,size in sizes.items()]
+            self.assertTrue(hf_import.hardware_ok(hf_import.memory_profile("community/z-bf16","ZImagePipeline",bf),hw))
+
     def test_gated_and_unsafe_pipeline_not_downloaded(self):
         import hf_import
         with patch.object(hf_import,"json_get",return_value={"sha":"a"*40,"gated":"auto","pipeline_tag":"text-to-image"}):

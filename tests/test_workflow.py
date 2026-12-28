@@ -101,6 +101,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("images",self.requests[5]["messages"][-1])
         self.assertNotIn("images",self.requests[-1]["messages"][-1])
 
+    def test_hybrid_layout_text_verified_after_background(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        # Install the real layout role in this task's saved team snapshot.
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Layout Designer","Typography and composition","local:latest","",json.dumps(["read","write","layout"])))
+        state=self.state(tid);state["agents"][str(aid)]=server.one("select * from agents where id=?",(aid,))
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        plan["steps"][-1].update(agent_id=aid,title="Layout",task="Add exact title",criteria="Exact editable text",output_kind="files",outputs=["poster.svg"])
+        plan["outputs"].append("poster.svg")
+        good='{"verdict":"PASS","feedback":"checked"}'
+        def compose():
+            result=json.loads(server.execute_code(state["agents"][str(aid)],tid,"compose_layout",{"source":"art.png","output":"poster.svg","layers":[{"text":"Привет!","x":16,"y":16,"size":8,"anchor":"middle"}]},["read","write","layout"],None))
+            self.assertEqual(result["status"],"completed",result)
+            return "Saved poster.svg"
+        with self.fake_model([json.dumps(plan),"concept",good,record,good,good,compose,good]),patch.object(server.attachments,"vision",return_value=True),patch.object(server.game,"managed",return_value=root):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertIn("Background artwork only",self.requests[4]["messages"][-1]["content"])
+        self.assertIn("Привет!",self.requests[-1]["messages"][-1]["content"])
+        self.assertEqual(self.state(tid)["steps"][-1]["attempts"][-1]["verified_outputs"],["poster.svg"])
+
     def test_design_stale_or_other_agent_file_does_not_unlock_qa(self):
         tid,plan,record,root=self.design_stage_fixture(rounds=1)
         record() # recorded earlier, before the actual producing attempt

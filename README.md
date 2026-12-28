@@ -635,3 +635,33 @@ its existing round, call and time limits. If it cannot produce the file, the
 task stops with the missing-output reason and can be continued. Existing plans
 are migrated conservatively using their declared paths and executor tools;
 legacy passes without evidence can be reopened before downstream work.
+
+
+### Hybrid design team and Z-Image memory
+
+The Design / visual assets template now has Art Director, Image Artist,
+Layout Designer, Vector Designer, and independent Visual QA. For an existing
+design project, use Environment → Upgrade design team. This adds any missing
+Image Artist / Layout Designer without deleting previous agents, and grants
+the chosen QA read-only layout inspection. Start a new task to generate a
+new plan with the upgraded team.
+
+For designs with exact text, generate a clean background PNG without
+lettering, then use the built-in compose_layout tool to embed it in an SVG
+and place editable Unicode text layers. inspect_layout reads the actual
+strings from the SVG; preview in RootWasp or export PNG/PDF with the optional
+native Inkscape adapter. SVG remains editable. The compositor uses no shell
+or extra external runtime; font availability and layout still need visual
+review. It does not claim Adobe Illustrator native export.
+
+Hugging Face model inspection reports disk download size separately from
+estimated RAM/VRAM. The official Tongyi-MAI/Z-Image-Turbo is known to ship a
+roughly 24.6 GB FP32 transformer, loaded in BF16 by our worker with
+low-CPU-memory loading and model CPU offload. On a tight GPU we select
+sequential CPU offload; a Z-Image CUDA OOM is retried once with it. Estimates
+are not measured peak usage and do not guarantee inference success. The
+completely public third-party dimitribarbot/Z-Image-Turbo-BF16 pipeline is
+about 20.5 GB on disk and saves roughly 12.3 GB of download compared with the
+official full checkpoint. It is not downloaded automatically; inspect it
+separately. Other unknown formats remain conservatively estimated; no remote
+code, authentication or cloud inference is used.

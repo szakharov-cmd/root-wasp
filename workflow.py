@@ -274,6 +274,9 @@ def step_contracts(state,env):
         if kind=="files" and ("image_generation" in permissions(step) or any(p.lower().endswith(deliverables.RASTER_EXTENSIONS) for p in outputs)):
             kind="image"
         step["output_kind"]=kind
+        agent=agents[str(step["agent_id"])]
+        if env["profile"]=="design" and kind!="text" and "layout" in permissions(step) and (agent["name"]=="Layout Designer" or agent["role"]=="Typography and composition"):
+            step["requires_layout"]=True
     # Old plans specified only final paths. Route them to the stage that can
     # produce them, never to a later text-only summary.
     assigned={p for step in steps for p in step["outputs"]}
@@ -293,6 +296,8 @@ def stage_check(api,task,step,current):
     if kind not in ("files","image"):return [],[],[]
     items=deliverables.stage_outputs(api,task,step["agent_id"],current.get("artifact_after",0))
     missing=deliverables.stage_missing(items,step["outputs"],kind)
+    if step.get("requires_layout") and not any(f.get("adapter")=="layout" and f.get("text_layers") for f in items):
+        missing.append("editable SVG with actual text layers produced by compose_layout")
     # Only actual readable pixels from this step. No user references or old
     # task exports may stand in for the designer's result.
     visuals=[]
@@ -452,6 +457,8 @@ def run(api,tid):
                     "\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+"\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
                     '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","output_kind":"files","outputs":["deliverables/file.svg"],"depends_on":[]}]}'
                     "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. For each step set output_kind to text (concept/brief only, no files), files (actual saved files), or image (actual raster output from a tool), and outputs to exact paths produced by THIS step. Assign all final paths to the actual producing steps. Assign file-producing steps to agents with appropriate permissions. Image Artist must call generate_image and produce a real PNG, not merely a prompt or description. Vector Designer must create actual editable files. Never ask QA to inspect files on concept-only steps. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
+            if env["profile"]=="design" and any("layout" in json.loads(a["tools"]) for a in allowed.values()):
+                prompt+="\nDESIGN TYPOGRAPHY WORKFLOW: for any poster, cover, banner or illustration requiring exact text, assign Image Artist a text-free background PNG with space for type; assign Layout Designer a dependent files step producing an editable SVG using compose_layout on that actual background. All required text must be Unicode text layers, not synthetic letters in generated art. Export PNG/PDF if requested, while keeping SVG as an editable output. Review background solely on art and available text space; review typography in downstream layout. Use Vector Designer for purely vector work. For text-free illustrations omit layout."
             prompt+=workspace.context_prompt(task)
             if task["output_mode"]=="files":prompt+="\nUser explicitly requires actual output files."
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
@@ -472,7 +479,7 @@ def run(api,tid):
                         perms=set(project_env.allowed(env,json.loads(allowed[x["agent_id"]]["tools"])))
                         if x["output_kind"]=="image" and not ({"image_generation","inkscape"}&perms):
                             raise ValueError("Image step needs an executor with image generation/export permission")
-                        if x["output_kind"]=="files" and not ({"write","inkscape","godot","image_generation"}&perms):
+                        if x["output_kind"]=="files" and not ({"write","inkscape","godot","image_generation","layout"}&perms):
                             raise ValueError("File step needs an executor with file production permission")
                     workspace.auto_title(api,tid,parsed.get("title") or steps[0]["title"])
                     break
@@ -504,10 +511,12 @@ def run(api,tid):
                         state["phase"]="needs_review"; state["attention"]="round_limit"; save("needs_review",report()); return
                     attempts.append({"work":"","review":None,"artifact_after":api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"]})
                 current=attempts[-1]
+                layout_later=env["profile"]=="design" and step["output_kind"]=="image" and any(
+                    step["id"] in x["depends_on"] and "layout" in json.loads(agents[str(x["agent_id"])]["tools"]) for x in state["steps"])
                 if not current["work"]:
                     step["status"]="working"; save()
                     previous="\n".join(
-                        f"{dep['title']}: {dep['attempts'][-1]['work'][:4000]}"
+                        f"{dep['title']}: {dep['attempts'][-1]['work'][:4000]}\nVerified files: {', '.join(dep['attempts'][-1].get('verified_outputs',[]))}"
                         for dep in state["steps"] if dep["id"] in step["depends_on"]
                     )[:10000]
                     fixes=attempts[-2]["review"]["feedback"] if len(attempts)>1 else ""
@@ -525,6 +534,7 @@ def run(api,tid):
                     if step["output_kind"]=="image":prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
                     elif step["output_kind"]=="text":prompt+="\nThis is a concept/text-only stage: do not claim that images or files have been produced; downstream stages create them."
                     elif step is state["steps"][-1] and (task["output_mode"]=="files" or state.get("requires_files")):prompt+="\nActual file creation is required. Report concrete saved paths."
+                    if layout_later:prompt+="\nThis is the background artwork stage. Generate NO final text or pseudo-lettering. Leave space for the exact text to be added by Layout Designer next."
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
                     sender=cfg["reviewer_id"] if len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed") else cfg["leader_id"]
@@ -540,6 +550,7 @@ def run(api,tid):
                 if absent:
                     feedback=deliverables.feedback(absent)
                     if step["output_kind"]=="image":feedback+=" Use generate_image or an appropriate image export tool; do not return a prompt or a description instead."
+                    if step.get("requires_layout"):feedback+=" Use compose_layout on the actual background image and preserve the exact requested Unicode text."
                     errors=[r for r in api.executions(tid,step["agent_id"]) if r["status"]=="error"]
                     if errors:feedback+=" Latest recorded tool error: "+errors[-1]["output"][-1000:]
                     current["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":feedback}
@@ -560,6 +571,9 @@ def run(api,tid):
                 elif step["output_kind"]=="text":qa_base+="\nThis is a concept/text-only stage. Review the text and criteria only; no file or image is expected until a later production step. Do not review nonexistent files or reject this stage for missing downstream outputs."
                 else:qa_base+="\nNo actual output files were verified for this step. Review only the text evidence; do not claim to inspect nonexistent files."
 
+                if layout_later:qa_base+="\nBackground artwork only: final typography belongs to a later stage. Do not reject for absent requested letters; check space and absence of fake lettering."
+                layers=[{"path":f["name"],"texts":f["text_layers"]} for f in items if f.get("text_layers")]
+                if layers:qa_base+="\nActual hash-verified editable text layers: "+json.dumps(layers,ensure_ascii=False)[:3000]+". Check exact required wording, case and punctuation; visual appearance requires actual rendered pixels."
                 if step.get("continuation_note"):qa_base+="\nUser clarification: "+step["continuation_note"]
                 if cfg.get("require_godot"):
                     if "execution_review" not in current:
@@ -603,6 +617,8 @@ def run(api,tid):
                     else: qa_base+="\nVerified runner result: "+check["feedback"]
                 if current.get("review") is None and not cfg.get("require_tests") and not cfg.get("require_godot"):
                     review_perms=registry.review_permissions(env)&set(json.loads(reviewer["tools"]))
+                    if env["profile"]=="design" and not any(f["name"].lower().endswith(".svg") for f in items):
+                        review_perms-={"inkscape","layout"}
                     if review_perms and (items or step["output_kind"]=="auto" and env["profile"]!="design") and "adapter_review" not in current:
                         current["adapter_review"]=text_agent(reviewer,qa_base+"\nExecutor report: "+current["work"][:5000]+"\nInspect actual relevant project files with read-only adapter tools where applicable. Use recorded evidence. Do not invent visual assessment or modify files.",("read","list",*review_perms))
                         save()
@@ -627,6 +643,7 @@ def run(api,tid):
                                     boundary()
                                     api.log(tid,"Visual QA: actual output pixels supplied: "+name,"reference",reviewer["id"])
                                     brief=(f"Request: {task['prompt'][:3000]}\nStep: {step['task'][:1500]}\nCriteria: {step['criteria'][:1500]}")
+                                    if layout_later:brief+="\nBackground artwork only; typography is added in a later layout stage. Check negative space and absence of accidental pseudo-text, not final letters."
                                     names=", ".join(r[0] for r in refs)
                                     raw=model_json(reviewer,brief+"\nThe first image is ACTUAL OUTPUT: "+name+
                                         (". Remaining images are user references in this order: "+names if refs else ". No user reference images.")+

@@ -20,12 +20,50 @@ class DirectImageTests(unittest.TestCase):
         with patch.object(server,"models",return_value={"models":[{"name":"local"},{"name":"vision"}]}),patch.object(attachments,"vision",return_value=True):
             result=server.create_design_team(self.pid,"local","vision")
         people=server.rows("select * from agents where project_id=? order by id",(self.pid,))
-        self.assertEqual([x["name"] for x in people],["Art Director","Image Artist","Vector Designer","Visual QA"])
+        self.assertEqual([x["name"] for x in people],["Art Director","Image Artist","Layout Designer","Vector Designer","Visual QA"])
         self.assertEqual(people[-1]["model"],"vision")
         self.assertTrue(result["vision_qa"])
         self.assertIn("image_generation",json.loads(people[1]["tools"]))
         self.assertNotIn("image_generation",json.loads(people[-1]["tools"]))
         self.assertEqual(workflow.team(server,self.pid)["reviewer_id"],people[-1]["id"])
+    def test_upgrade_layout_keeps_agents_and_is_idempotent(self):
+        with patch.object(server,"models",return_value={"models":[{"name":"local"},{"name":"vision"}]}),patch.object(attachments,"vision",return_value=True):
+            original=server.create_design_team(self.pid,"local","vision")
+            lid=original["agents"][2]
+            server.execute("delete from agents where id=?",(lid,))
+            old=server.rows("select id from agents where project_id=?",(self.pid,))
+            first=server.create_design_team(self.pid,"local","vision",upgrade=True)
+            second=server.create_design_team(self.pid,"local","vision",upgrade=True)
+            self.assertEqual(first["agents"],second["agents"])
+            self.assertTrue({x["id"] for x in old}.issubset({x["id"] for x in server.rows("select id from agents where project_id=?",(self.pid,))}))
+            self.assertEqual(len(server.rows("select id from agents where project_id=?",(self.pid,))),5)
+
+    def test_layout_exact_unicode_and_verified_output(self):
+        import layout_adapter, deliverables
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Layout Designer","Typography and composition","local","",json.dumps(["read","write","layout"])))
+        tid=server.execute("insert into tasks(project_id,agent_id,prompt,status,created) values(?,?,?,?,?)",(self.pid,aid,"Create","running",time.time()))
+        agent=server.one("select * from agents where id=?",(aid,))
+        background=self.root/"art.png";background.write_bytes(png(512,512))
+        requested='Привет, мир! & <точный текст>\nROOT WASP'
+        args={"source":"art.png","output":"deliverables/poster.svg","layers":[{"text":requested,"x":256,"y":150,"size":32,"weight":"bold","anchor":"middle"}]}
+        def run(tool,args,perms):return json.loads(server.execute_code(agent,tid,tool,args,perms,None))
+        first=run("compose_layout",args,["read","write","layout"])
+        self.assertEqual(first["status"],"completed",first)
+        output=self.root/"deliverables/poster.svg"
+        actual=layout_adapter.inspect_svg(output)
+        self.assertEqual(actual["text_layers"][0]["text"],requested)
+        self.assertTrue(actual["has_embedded_background"])
+        outputs=deliverables.stage_outputs(server,server.one("select * from tasks where id=?",(tid,)),aid)
+        self.assertEqual(outputs[0]["text_layers"],[requested])
+        self.assertEqual(run("inspect_layout",{"source":"deliverables/poster.svg"},["read","layout"])["status"],"completed")
+        self.assertEqual(run("compose_layout",{**args,"replace":True},["read","write","layout"])["status"],"completed")
+        with self.assertRaises(ValueError):registry.run(server,self.pid,tid,"compose_layout",args,["read","layout"],None)
+        self.assertEqual(run("compose_layout",{**args,"source":"../outside.png"},["read","write","layout"])["status"],"error")
+        self.assertEqual(run("compose_layout",{**args,"layers":[{"text":"oops","x":-1,"y":1,"size":32}]},["read","write","layout"])["status"],"error")
+        self.assertEqual(background.read_bytes(),png(512,512))
+        output.write_text("changed")
+        self.assertEqual(run("compose_layout",{**args,"replace":True},["read","write","layout"])["status"],"error")
+
     def test_parameters(self):
         args={"prompt":"forest landscape","width":512,"height":768,"seed":45}
         m=image.parameters("base.safetensors",args)

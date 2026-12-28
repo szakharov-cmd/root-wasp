@@ -81,7 +81,7 @@ def collect(api,pid,tid):
                 p=project_path(api,pid,name)
                 try:valid=bool(p and p.stat().st_size==f.get("size") and (not f.get("sha256") or hashlib.sha256(p.read_bytes()).hexdigest()==f["sha256"]))
                 except OSError:valid=False
-                found[key]={"name":name,"kind":"export","path":name,"size":f.get("size",0),"available":valid,"verified":valid,"width":f.get("width"),"height":f.get("height"),"record_id":a["id"],"agent_id":a["agent_id"],"adapter":f.get("adapter")}
+                found[key]={"name":name,"kind":"export","path":name,"size":f.get("size",0),"available":valid,"verified":valid,"width":f.get("width"),"height":f.get("height"),"record_id":a["id"],"agent_id":a["agent_id"],"adapter":f.get("adapter"),"text_layers":f.get("text_layers")}
         else:
             key=("artifact",a["name"])
             if key not in found:

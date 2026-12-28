@@ -6,6 +6,7 @@ import runner
 import game
 import components
 import vector_adapter
+import layout_adapter
 import image_adapter
 import managed_cleanup as cleanup
 
@@ -41,6 +42,17 @@ register(Adapter("inkscape","Inkscape 1.x","design","inkscape","Inkscape: про
          },("source","output","format"),("read","write"),True)),
     vector_adapter.status,vector_adapter.execute,vector_adapter.configure,
     "Create original editable SVG files using write_file. Export actual files using inkscape_export, inspect via inkscape_inspect. SVG must be self-contained; external links and active content are not supported. Report actual output paths and metadata. No visual QA or Adobe .ai export.",("global",)))
+
+register(Adapter("layout","Текст и вёрстка","design","layout","Редактируемые текстовые слои",
+    "Built-in deterministic SVG compositor; embeds existing artwork and renders exact Unicode text as editable layers. No additional runtime.",
+    (Tool("compose_layout","Create an editable SVG using an actual PNG/JPEG background from the project. Text is overlayed exactly, not drawn by a graphic model. Each layer has text, x and y (baseline, in background pixels), size, #RRGGBB color, font, weight, anchor and optional line_height. Preserve exact user spelling. Use replace=true only for this task's own unchanged layout.",{
+        "source":S,"output":S,"replace":{"type":"boolean"},
+        "layers":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{
+            "text":S,"x":{"type":"number"},"y":{"type":"number"},"size":{"type":"number"},"color":S,
+            "font":enum(layout_adapter.FONTS,"sans-serif"),"weight":enum(("normal","bold"),"normal"),"anchor":enum(("start","middle","end"),"start"),"line_height":{"type":"number"}},"required":["text","x","y","size"]}}},("source","output","layers"),("read","write")),
+     Tool("inspect_layout","Read actual SVG geometry and editable text layer strings. Compare the exact Unicode text with the original user request; this checks spelling, not visual layout.",{"source":S},("source",),("read",),False,True)),
+    layout_adapter.status,layout_adapter.execute,None,
+    "For text over generated artwork, use compose_layout with the real background PNG/JPEG, never ask the image model to render final typography. Keep exact case, punctuation, and language. Save editable SVG and export with Inkscape if required. inspect_layout reads actual text layers; never claim it verifies visual appearance.",(),True))
 
 register(Adapter("image_generation","Генерация изображений · SDXL / SD 1.x","image_generation","image_generation","Генерация и правки растровых изображений",
     "Local text-to-image and image-to-image using a selected trusted SDXL/SD checkpoint. Direct local inference, no cloud or custom code.",

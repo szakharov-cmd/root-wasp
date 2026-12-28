@@ -36,12 +36,14 @@ class AdapterTests(unittest.TestCase):
     def task(self,pid,aid,status="running"):
         return server.execute("insert into tasks(project_id,agent_id,prompt,status,created) values(?,?,?,?,?)",(pid,aid,"Create asset",status,time.time()))
     def test_registry_and_permissions(self):
-        self.assertEqual(set(registry.REGISTRY),{"python","godot","inkscape","image_generation"})
+        self.assertEqual(set(registry.REGISTRY),{"python","godot","inkscape","image_generation","layout"})
         env=project_env.get(server,self.pid)
         def names(p):return {t["function"]["name"] for t in registry.exposed(env,p)}
         self.assertEqual(names(["inkscape","read"]),{"inkscape_inspect"})
         self.assertEqual(names(["inkscape","read","write"]),{"inkscape_inspect","inkscape_export"})
         self.assertEqual(names(["read","write"]),set())
+        self.assertEqual(names(["layout","read"]),{"inspect_layout"})
+        self.assertEqual(names(["layout","read","write"]),{"inspect_layout","compose_layout"})
         self.assertEqual(project_env.allowed(project_env.get(server,self.other),["read","inkscape"]),["read"])
         a=self.agent(self.pid,["read","inkscape"]);tid=self.task(self.pid,a)
         with self.assertRaises(ValueError):registry.run(server,self.pid,tid,"inkscape_export",{"source":"assets/sample.svg","output":"out.png","format":"png"},["read","inkscape"],None)

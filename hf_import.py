@@ -52,6 +52,32 @@ def manifest_for(obj,index):
     if len(files)>300 or sum(f["size"] for f in files)>100*GIB:raise ValueError("Pipeline exceeds managed download limits")
     return files,weights
 
+def memory_profile(repo,cls,files):
+    """Disk bytes are not runtime bytes. Known official Z-Turbo stores its
+    6B transformer in FP32, whereas our worker loads it directly in BF16.
+    Other repositories remain conservatively estimated from on-disk files.
+    """
+    parts={}
+    for f in files:
+        if f["name"].endswith(".safetensors"):
+            part=f["name"].split("/")[0];parts[part]=parts.get(part,0)+f["size"]
+    total=sum(f["size"] for f in files)
+    runtime_parts=dict(parts)
+    converted=(repo.casefold()=="tongyi-mai/z-image-turbo" and cls=="ZImagePipeline"
+        and 22*GIB<=parts.get("transformer",0)<=24*GIB
+        and 7*GIB<=parts.get("text_encoder",0)<=8*GIB
+        and not set(parts)-{"transformer","text_encoder","vae"})
+    if converted:runtime_parts["transformer"]=(parts["transformer"]+1)//2
+    runtime_total=total-sum(parts.values())+sum(runtime_parts.values())
+    largest=max(runtime_parts.values(),default=total)
+    return {"estimate":largest+3*GIB,"ram_estimate":runtime_total+(4 if converted else 3)*GIB,
+            "runtime_weights":sum(runtime_parts.values()),"memory_mode":"bf16_cpu_offload" if converted else "cpu_offload"}
+
+def hardware_ok(profile,hw):
+    gpu=max((g["total"] for g in hw.get("gpus",[])),default=0)
+    return bool(gpu and profile["estimate"]<=gpu and profile["ram_estimate"]<=hw.get("ram_available",0))
+
+
 def inspect(api,repo):
     import model_catalog
     repo=model_catalog.hf_repo(repo)
@@ -68,11 +94,14 @@ def inspect(api,repo):
         try:
             index=json_get("https://huggingface.co/"+repo+"/resolve/"+revision+"/model_index.json",128*1024)
             cls=validate_index(index);files,weights=manifest_for(obj,index)
-            total=sum(x["size"] for x in files);largest=max(weights.values())
-            hw=api.hardware();gpu=max((g["total"] for g in hw.get("gpus",[])),default=0);ram=hw.get("ram_available",0)
-            estimate=largest+3*GIB
-            result.update(kind="pipeline",pipeline=cls,family=PIPELINES[cls],size=total,estimate=estimate,files=files,hardware_ok=bool(gpu and estimate<=gpu and total+3*GIB<=ram))
-            if not result["hardware_ok"]:result["reason"]="Full pipeline may exceed available RAM/VRAM; choose a lighter compatible model or quantized variant. Download is blocked to avoid wasting disk space."
+            total=sum(x["size"] for x in files)
+            profile=memory_profile(repo,cls,files)
+            result.update(kind="pipeline",pipeline=cls,family=PIPELINES[cls],size=total,files=files,**profile,hardware_ok=hardware_ok(profile,api.hardware()))
+            if repo.casefold()=="tongyi-mai/z-image-turbo":
+                result["alternative"]="https://huggingface.co/dimitribarbot/Z-Image-Turbo-BF16"
+            if not result["hardware_ok"]:result["reason"]="Estimated inference RAM/VRAM exceeds available resources. Choose a smaller compatible pipeline or close other applications. Download remains blocked."
+            elif profile["memory_mode"]=="bf16_cpu_offload":
+                result.update(supported=True,reason="Official FP32 transformer is loaded in BF16 with CPU offload. Disk download is larger than runtime weights; memory estimates are approximate.")
             else:result.update(supported=True,reason="Compatible pipeline format; memory estimate is approximate. Images are generated locally.")
         except (ValueError,TypeError,KeyError,OSError) as e:result["reason"]=str(e)
         return result

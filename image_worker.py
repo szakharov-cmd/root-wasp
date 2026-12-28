@@ -16,7 +16,7 @@ def prepare(root):
             "text_encoder/config.json","text_encoder_2/config.json","tokenizer/*.json","tokenizer/*.txt",
             "tokenizer_2/*.json","tokenizer_2/*.txt","feature_extractor/*.json"])
 
-def generate(spec):
+def generate_once(spec,force_sequential=False):
     import torch
     from PIL import Image, ImageOps
     from diffusers import StableDiffusionPipeline,StableDiffusionImg2ImgPipeline,StableDiffusionXLPipeline,StableDiffusionXLImg2ImgPipeline,EulerDiscreteScheduler
@@ -31,7 +31,7 @@ def generate(spec):
         if cls_name not in ("StableDiffusionPipeline","StableDiffusionXLPipeline","ZImagePipeline","Krea2Pipeline"):raise ValueError("Unsupported pipeline")
         if reference and cls_name in ("ZImagePipeline","Krea2Pipeline"):raise ValueError("Text-to-image only")
         cls=getattr(diffusers,cls_name)
-        kwargs={"local_files_only":True,"torch_dtype":torch.bfloat16 if cls_name in ("ZImagePipeline","Krea2Pipeline") else torch.float16,"use_safetensors":True}
+        kwargs={"local_files_only":True,"torch_dtype":torch.bfloat16 if cls_name in ("ZImagePipeline","Krea2Pipeline") else torch.float16,"use_safetensors":True,"low_cpu_mem_usage":True}
         if cls_name=="StableDiffusionPipeline":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
         pipe=cls.from_pretrained(req["checkpoint"],**kwargs)
         if reference:
@@ -43,7 +43,13 @@ def generate(spec):
         if family=="SD1":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
         pipe=cls.from_single_file(req["checkpoint"],**kwargs)
         pipe.scheduler=EulerDiscreteScheduler.from_config(pipe.scheduler.config)
-    pipe.enable_model_cpu_offload()
+    sequential=force_sequential
+    if family=="pipeline:ZImagePipeline":
+        largest=sum(p.numel()*p.element_size() for p in pipe.transformer.parameters())
+        free,_=torch.cuda.mem_get_info()
+        sequential=sequential or free<largest+3*1024**3
+    if sequential:pipe.enable_sequential_cpu_offload()
+    else:pipe.enable_model_cpu_offload()
     if hasattr(pipe.vae,"enable_tiling"):pipe.vae.enable_tiling()
     args={"prompt":meta["prompt"],"negative_prompt":meta["negative"],"num_inference_steps":meta["steps"],"guidance_scale":meta["cfg"],"generator":torch.Generator(device="cpu").manual_seed(meta["seed"])}
     if reference:
@@ -52,6 +58,20 @@ def generate(spec):
     else:args.update(width=meta["width"],height=meta["height"])
     with torch.inference_mode():image=pipe(**args).images[0]
     image.save(spec.parent/"result.png",format="PNG")
+
+def generate(spec):
+    import gc
+    import torch
+    retry=False
+    try:
+        generate_once(spec)
+    except torch.cuda.OutOfMemoryError:
+        if json.loads(spec.read_text())["family"]!="pipeline:ZImagePipeline":raise
+        retry=True
+    if retry:
+        # Leave the exception scope so the previous pipeline is released.
+        gc.collect();torch.cuda.empty_cache()
+        generate_once(spec,force_sequential=True)
 
 if __name__=="__main__":
     if len(sys.argv)!=3:raise SystemExit("Expected prepare or generate and a local path")
