@@ -32,7 +32,11 @@ def normalize(data):
     caps=data.get("capabilities",[]) if profile=="custom" else PROFILES[profile]["capabilities"]
     if not isinstance(caps,list) or any(not isinstance(x,str) or x not in CAPABILITIES for x in caps):
         raise ValueError("Unknown environment capability")
-    return {"profile":profile,"capabilities":[x for x in CAPABILITIES if x in caps]}
+    config={"profile":profile,"capabilities":[x for x in CAPABILITIES if x in caps]}
+    if profile=="design" and "design_mode" in data:
+        if data["design_mode"] not in ("direct","layout"):raise ValueError("Invalid design workflow mode")
+        config["design_mode"]=data["design_mode"]
+    return config
 
 def infer(c,p):
     tools=set()
@@ -109,7 +113,7 @@ def scaffold_extras(dest,config):
         for folder in ("assets","deliverables"):
             (dest/folder).mkdir(exist_ok=True)
             (dest/folder/"README.md").write_text("# "+folder+"\n")
-        (dest/"brief.md").write_text("# Design brief\n\n## Goal\n\n## Requirements\n\n## Deliverables\n\nFor artwork with exact typography: retain a text-free PNG in assets/, compose editable text in a self-contained SVG in deliverables/, and export PNG/PDF only when required. Never generate final lettering as image pixels.\n")
+        (dest/"brief.md").write_text("# Design brief\n\n## Goal\n\n## Requirements\n\n## Deliverables\n\nChoose direct generation for finished raster designs, or editable layout for exact Unicode typography in SVG. Save actual outputs in deliverables/.\n")
 
 def init_workspace(api,pid):
     config=get(api,pid)

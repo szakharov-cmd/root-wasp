@@ -28,13 +28,13 @@ def generate_once(spec,force_sequential=False):
     if family.startswith("pipeline:"):
         import diffusers
         cls_name=family.split(":",1)[1]
-        if cls_name not in ("StableDiffusionPipeline","StableDiffusionXLPipeline","ZImagePipeline","Krea2Pipeline"):raise ValueError("Unsupported pipeline")
+        if cls_name not in ("StableDiffusionPipeline","StableDiffusionXLPipeline","ZImagePipeline","Krea2Pipeline","Flux2KleinPipeline"):raise ValueError("Unsupported pipeline")
         if reference and cls_name in ("ZImagePipeline","Krea2Pipeline"):raise ValueError("Text-to-image only")
         cls=getattr(diffusers,cls_name)
-        kwargs={"local_files_only":True,"torch_dtype":torch.bfloat16 if cls_name in ("ZImagePipeline","Krea2Pipeline") else torch.float16,"use_safetensors":True,"low_cpu_mem_usage":True}
+        kwargs={"local_files_only":True,"torch_dtype":torch.bfloat16 if cls_name in ("ZImagePipeline","Krea2Pipeline","Flux2KleinPipeline") else torch.float16,"use_safetensors":True,"low_cpu_mem_usage":True}
         if cls_name=="StableDiffusionPipeline":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
         pipe=cls.from_pretrained(req["checkpoint"],**kwargs)
-        if reference:
+        if reference and cls_name!="Flux2KleinPipeline":
             img_cls=StableDiffusionXLImg2ImgPipeline if cls_name=="StableDiffusionXLPipeline" else StableDiffusionImg2ImgPipeline
             pipe=img_cls.from_pipe(pipe)
     else:
@@ -43,16 +43,25 @@ def generate_once(spec,force_sequential=False):
         if family=="SD1":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
         pipe=cls.from_single_file(req["checkpoint"],**kwargs)
         pipe.scheduler=EulerDiscreteScheduler.from_config(pipe.scheduler.config)
+    policy=req.get("performance",{})
     sequential=force_sequential
-    if family=="pipeline:ZImagePipeline":
-        largest=sum(p.numel()*p.element_size() for p in pipe.transformer.parameters())
+    components=[getattr(pipe,name,None) for name in ("transformer","unet","text_encoder","text_encoder_2","vae")]
+    sizes=[sum(p.numel()*p.element_size() for p in module.parameters()) for module in components if module is not None and hasattr(module,"parameters")]
+    if sizes:
         free,_=torch.cuda.mem_get_info()
-        sequential=sequential or free<largest+3*1024**3
+        sequential=sequential or free<max(sizes)+policy.get("reserve_bytes",3*1024**3)
+    if policy.get("mode")=="background":sequential=True
     if sequential:pipe.enable_sequential_cpu_offload()
     else:pipe.enable_model_cpu_offload()
     if hasattr(pipe.vae,"enable_tiling"):pipe.vae.enable_tiling()
     args={"prompt":meta["prompt"],"negative_prompt":meta["negative"],"num_inference_steps":meta["steps"],"guidance_scale":meta["cfg"],"generator":torch.Generator(device="cpu").manual_seed(meta["seed"])}
-    if reference:
+    if family=="pipeline:Flux2KleinPipeline":
+        args.pop("negative_prompt",None)
+        if meta["negative"]:args["prompt"]+=". Avoid: "+meta["negative"]
+        args.update(width=meta["width"],height=meta["height"])
+        if reference:
+            with Image.open(reference) as im:args["image"]=im.convert("RGB").copy()
+    elif reference:
         with Image.open(reference) as im:args["image"]=ImageOps.fit(im.convert("RGB"),(meta["width"],meta["height"]),method=Image.Resampling.LANCZOS)
         args["strength"]=meta["denoise"]
     else:args.update(width=meta["width"],height=meta["height"])
@@ -66,7 +75,6 @@ def generate(spec):
     try:
         generate_once(spec)
     except torch.cuda.OutOfMemoryError:
-        if json.loads(spec.read_text())["family"]!="pipeline:ZImagePipeline":raise
         retry=True
     if retry:
         # Leave the exception scope so the previous pipeline is released.

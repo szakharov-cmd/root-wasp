@@ -38,6 +38,29 @@ class DirectImageTests(unittest.TestCase):
             self.assertTrue({x["id"] for x in old}.issubset({x["id"] for x in server.rows("select id from agents where project_id=?",(self.pid,))}))
             self.assertEqual(len(server.rows("select id from agents where project_id=?",(self.pid,))),5)
 
+    def test_direct_team_can_enable_optional_layout_without_removing_agents(self):
+        project_env.update(server,self.pid,{"profile":"design","design_mode":"direct"})
+        with patch.object(server,"models",return_value={"models":[{"name":"local"},{"name":"vision"}]}),patch.object(attachments,"vision",return_value=True):
+            original=server.create_design_team(self.pid,"local","vision")
+            names=[a["name"] for a in server.rows("select name from agents where project_id=? order by id",(self.pid,))]
+            self.assertEqual(names,["Art Director","Image Artist","Vector Designer","Visual QA"])
+            server.create_design_team(self.pid,"local","vision",upgrade=True)
+            self.assertEqual(len(server.rows("select id from agents where project_id=?",(self.pid,))),4)
+            project_env.update(server,self.pid,{"profile":"design","design_mode":"layout"})
+            server.create_design_team(self.pid,"local","vision",upgrade=True)
+        agents=server.rows("select id,name from agents where project_id=?",(self.pid,))
+        self.assertEqual(len(agents),5)
+        self.assertIn("Layout Designer",[a["name"] for a in agents])
+        self.assertTrue(set(original["agents"]).issubset({a["id"] for a in agents}))
+
+    def test_distilled_parameters_accept_native_settings(self):
+        flux=image.parameters("model",{"prompt":"Poster","steps":4,"cfg":1},family="pipeline:Flux2KleinPipeline")
+        self.assertEqual((flux["steps"],flux["cfg"]),(4,1))
+        turbo=image.parameters("model",{"prompt":"Poster","steps":9,"cfg":0},family="pipeline:ZImagePipeline")
+        self.assertEqual((turbo["steps"],turbo["cfg"]),(9,0))
+        with self.assertRaises(ValueError):image.parameters("model",{"prompt":"Poster","steps":4})
+        with self.assertRaises(ValueError):image.parameters("model",{"prompt":"Poster","cfg":0})
+
     def test_layout_exact_unicode_and_verified_output(self):
         import layout_adapter, deliverables
         aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Layout Designer","Typography and composition","local","",json.dumps(["read","write","layout"])))

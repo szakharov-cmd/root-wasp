@@ -398,7 +398,7 @@ def is_layout_stage(state,step):
         re.search(r"typograph|layout|typeset|типограф|компонов|макет|в[её]рст",step["title"]+" "+step["task"]+" "+agent["role"],re.I)))
 
 def background_layouts(state,step):
-    if state.get("environment",{}).get("profile")!="design" or step["output_kind"]!="image" or is_layout_stage(state,step):
+    if state.get("environment",{}).get("profile")!="design" or state.get("environment",{}).get("design_mode")=="direct" or step["output_kind"]!="image" or is_layout_stage(state,step):
         return []
     agent=state["agents"][str(step["agent_id"])]
     if "image_generation" not in json.loads(agent["tools"]):return []
@@ -635,6 +635,8 @@ def run(api,tid):
         installed={x["name"] for x in api.models()["models"]}
         if agent["model"] not in installed: raise ValueError("Configured local model unavailable: "+agent["model"])
         a=limited_agent(agent,())
+        if state.get("environment",{}).get("design_mode")=="direct" and agent["id"]==cfg["leader_id"]:
+            a={**a,"prompt":a["prompt"]+"\nDIRECT MODE takes precedence over old template instructions: use a single complete raster generation stage, no separate layout."}
         messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."+("\nMANDATORY STAGE SCOPE: "+scope if scope else "")},
                   {"role":"user","content":prompt}]
         if images:messages[-1]["images"]=images
@@ -645,7 +647,13 @@ def run(api,tid):
         return (msg.get("content") or "").strip()
     def text_agent(agent,prompt,allow,history=False):
         boundary()
-        return api.run_agent(limited_agent(agent,allow),prompt,tid,budget=budget,
+        a=limited_agent(agent,allow)
+        if "image_generation" in json.loads(a["tools"]):
+            if state.get("environment",{}).get("design_mode")=="direct":
+                a={**a,"prompt":a["prompt"]+"\nDIRECT MODE overrides old background-only instructions: generate the finished artwork including requested final lettering in the actual PNG. Do not leave text for a later agent."}
+            elif any(x["agent_id"]==agent["id"] and x["status"]=="working" and background_stage(state,x) for x in state["steps"]):
+                a={**a,"prompt":a["prompt"]+"\nEDITABLE LAYOUT MODE overrides direct generation instructions for this background: create artwork without any final lettering. The downstream layout specialist adds exact text."}
+        return api.run_agent(a,prompt,tid,budget=budget,
                              meter=meter,deadline=deadline,history_enabled=history,**({"reference_pixels":False} if agent["id"]==cfg["reviewer_id"] else {}))
     def report():
         parts=[]
@@ -670,6 +678,10 @@ def run(api,tid):
         if cfg.get("require_godot"):
             allowed={k:v for k,v in allowed.items() if {"read","list","write","godot"}.issubset(json.loads(v["tools"]))}
             if not allowed:raise ValueError("Godot workflow requires an executor with read, list, write and Godot permissions")
+        direct_design=env.get("profile")=="design" and env.get("design_mode")=="direct"
+        if direct_design and not state["steps"]:
+            allowed={k:v for k,v in allowed.items() if not ("layout" in json.loads(v["tools"]) and "image_generation" not in json.loads(v["tools"]))}
+            if not allowed:raise ValueError("Direct design mode needs an Image Artist or Vector Designer executor")
         if not state["steps"]:
             roster=json.dumps([{"agent_id":a["id"],"name":a["name"],"role":a["role"],"tools":project_env.allowed(env,json.loads(a["tools"]))} for a in allowed.values()],ensure_ascii=False)
             project=api.one("select * from projects where id=?",(task["project_id"],))
@@ -679,10 +691,12 @@ def run(api,tid):
                     "\nProject environment: "+env["profile"]+"; enabled capabilities: "+", ".join(env["capabilities"])+"\nRequest: "+task["prompt"]+"\nAllowed executors: "+roster+
                     '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","output_kind":"files","outputs":["deliverables/file.svg"],"depends_on":[]}]}'
                     "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. For each step set output_kind to text (concept/brief only, no files), files (actual saved files), or image (actual raster output from a tool), and outputs to exact paths produced by THIS step. Assign all final paths to the actual producing steps. Assign file-producing steps to agents with appropriate permissions. Image Artist must call generate_image and produce a real PNG, not merely a prompt or description. Vector Designer must create actual editable files. Never ask QA to inspect files on concept-only steps. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
-            if env["profile"]=="design" and any("layout" in json.loads(a["tools"]) for a in allowed.values()):
+            if direct_design:
+                prompt+="\nDIRECT DESIGN MODE: produce finished raster artwork and requested lettering together via Image Artist. Do not plan a separate background or typography/layout stage. Review the finished image, including spelling and legibility. Use Vector Designer only for explicitly requested editable vector graphics. If exact editable text layers are essential, ask the user to select Editable layout mode before starting."
+            elif env["profile"]=="design" and any("layout" in json.loads(a["tools"]) for a in allowed.values()):
                 prompt+="\nDESIGN TYPOGRAPHY WORKFLOW: for any poster, cover, banner or illustration requiring exact text, assign Image Artist a text-free background PNG with space for type; assign Layout Designer a dependent files step producing an editable SVG using compose_layout on that actual background. All required text must be Unicode text layers, not synthetic letters in generated art. Export PNG/PDF if requested, while keeping SVG as an editable output. Review background solely on art and available text space; review typography in downstream layout. Never include final wording, typography, or layout acceptance criteria in the background stage. Make layout explicitly depend on the background stage. Use Vector Designer for purely vector work. For text-free illustrations omit layout."
             if env["profile"]=="design":
-                prompt+=f"\nUse unique new design output paths under deliverables/task-{tid}/ unless the user explicitly requires a different path. Reuse the exact same relative path in outputs, stage instructions and dependency references. Only the background stage generates its PNG; final artwork with text is exported by the layout stage."
+                prompt+=f"\nUse unique new design output paths under deliverables/task-{tid}/ unless the user explicitly requires a different path. Reuse the exact same relative path in outputs, stage instructions and dependency references. Only the background stage generates its PNG; final artwork with text is exported by the layout stage." if not direct_design else f"\nUse unique output paths under deliverables/task-{tid}/; Image Artist produces final PNG with typography."
             prompt+=workspace.context_prompt(task)
             if task["output_mode"]=="files":prompt+="\nUser explicitly requires actual output files."
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
@@ -697,6 +711,7 @@ def run(api,tid):
                     if not isinstance(required,bool):raise ValueError("requires_files must be boolean")
                     state["steps"]=steps;state["expected_outputs"]=expected;state["requires_files"]=required or bool(expected)
                     step_contracts(state,env)
+                    if direct_design and any(is_layout_stage(state,x) and any(y["output_kind"]=="image" and "image_generation" in json.loads(agents[str(y["agent_id"])]["tools"]) for y in steps[:steps.index(x)]) for x in steps):raise ValueError("Direct design mode cannot add a separate layout stage after image generation")
                     if env["profile"]=="design":design_paths(api,task,state)
                     if state["requires_files"] or task["output_mode"]=="files":
                         if all(x["output_kind"]=="text" for x in steps):raise ValueError("File request needs a production step, not only text concepts")
@@ -784,7 +799,10 @@ def run(api,tid):
                         if step.get("revision_after") is not None or len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed","user_action","qa_response_invalid"):prompt+="\nActual QA requested revision: use replace=true for your own recorded file when changing it. Keep unaffected files."
 
                     if step["output_kind"] in ("files","image"):prompt+="\nActual file creation is required at THIS step. Use the available file creation/export tools, wait for their success, then report concrete saved paths. A textual promise is not an output."
-                    if step["output_kind"]=="image":prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
+                    if step["output_kind"]=="image":
+                        prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
+                        import runtime_policy
+                        if runtime_policy.get(api)["mode"]=="background":prompt+="\nGlobal background mode: image area maximum 589824 pixels (e.g. 768x768). If larger dimensions are essential, ask the user to switch mode."
                     elif step["output_kind"]=="text":prompt+="\nThis is a concept/text-only stage: do not claim that images or files have been produced; downstream stages create them."
                     elif step is state["steps"][-1] and (task["output_mode"]=="files" or state.get("requires_files")):prompt+="\nActual file creation is required. Report concrete saved paths."
                     if layout_later:prompt+="\nThis is the background artwork stage. Generate NO final text or pseudo-lettering. Leave space for the exact text to be added by Layout Designer next."
@@ -938,10 +956,11 @@ def run(api,tid):
                             if v["verdict"]!="PASS":current["review"]={**v,"feedback":"Visual QA: "+v["feedback"]}
                             else:
                                 qa_base+="\nRecorded visual QA of "+", ".join(v["images"])+": "+v["feedback"][:2500]
-                                if layout_later:
-                                    # File validation and actual pixel review are sufficient for this
-                                    # intermediate asset. Never ask a global text QA to judge final type.
-                                    current["review"]={**v,"feedback":"Background visual QA: "+v["feedback"]}
+                                direct_pixels=direct_design and step["output_kind"]=="image" and items and all(f["name"] in v["images"] for f in items)
+                                if layout_later or direct_pixels:
+                                    # A verified raster deliverable is judged on actual pixels.
+                                    # Do not let a second text-only QA invent visual defects.
+                                    current["review"]={**v,"feedback":("Background visual QA: " if layout_later else "Final visual QA: ")+v["feedback"]}
                 if current.get("review") is None:
                     # Reserve room for reviewer instructions, response and JSON overhead.
                     # This is intentionally a conservative character estimate, not an

@@ -52,6 +52,8 @@ def db():
     c.row_factory = sqlite3.Row
     return c
 
+import runtime_policy
+
 def init():
     DATA.mkdir(parents=True, exist_ok=True)
     (DATA / "repos").mkdir(exist_ok=True)
@@ -67,6 +69,7 @@ def init():
           tool text not null, status text not null, exit_code integer, test_count integer not null,
           output text not null, duration real not null, created real not null)""")
         workflow.init(c)
+        runtime_policy.init(c)
         workspace.init(c)
         model_catalog.migrate_permissions(c)
         project_env.init(c)
@@ -595,6 +598,7 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
     if model not in installed or qa_model not in installed:raise ValueError("Select installed local models")
     visual=attachments.vision(api,qa_model)
     image_default=model_catalog.default_image(api)
+    direct=env.get("design_mode")=="direct"
     roles=[
         ("Art Director","Design lead","Plan visual direction and acceptance criteria. For artwork use Image Artist. For posters, covers, banners or designs with required typography, plan a genuine text-free background PNG from Image Artist, then Layout Designer with a dependency on that PNG to compose editable exact text, then export/completion as requested. For true vectors use Vector Designer. Do not substitute primitive SVG for artwork. Plan exact per-stage paths and separate image and typography criteria.",["read","list"]),
         ("Image Artist","Generative visual artist","Use generate_image for actual raster art. Develop detailed English prompts, composition, palette, lighting and materials. If the brief requires text, generate a clean background with readable negative space, NO letters, watermarks or pseudo-text; Layout Designer adds exact typography later. Use references or prior output for supported img2img revisions; report actual paths and seed.",["read","list","write","image_generation"]),
@@ -602,6 +606,9 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
         ("Vector Designer","Editable graphics and export","Create original structured editable SVG, typography/layout and true vector deliverables. Use Inkscape for technical inspection/export; do not claim a raster is vector artwork.",["read","list","write","inkscape"]),
         ("Visual QA","Independent visual and technical reviewer","Assess actual supplied image pixels for brief, composition, legibility, visual coherence, unwanted artifacts and reference fidelity. If reviewing a text-free background, do not demand final typography. Use inspect_layout to verify actual editable text including exact spelling, case and punctuation against the request, separately from visual evidence. Never claim to see images not supplied. Return specific actionable feedback.",["read","list","inkscape","layout"]),
     ]
+    if direct:
+        roles[0]=(roles[0][0],roles[0][1],"Plan complete raster artwork with typography in a single Image Artist stage. Only use Vector Designer for actual vector deliverables. Do not schedule a separate typography stage unless editable layout mode is enabled.",roles[0][3])
+        roles[1]=(roles[1][0],roles[1][1],"Generate finished artwork using generate_image, including exact requested text in quotation marks. Detail composition, palette, materials and typography. Save verified PNG. Check actual output and revise if QA finds real defects.",roles[1][3])
     existing=rows("select * from agents where project_id=?",(pid,))
     if existing:
         if not upgrade:raise ValueError("Project already has agents; use Upgrade design team")
@@ -615,8 +622,9 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
                 r=roles[1]
                 aid=c.execute("insert into agents(project_id,name,role,model,prompt,tools,image_model) values(?,?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]),image_default)).lastrowid
             layout=next((x for x in existing if {"layout","write"}.issubset(json.loads(x["tools"])) and x["id"] not in (cfg["leader_id"],cfg["reviewer_id"])),None)
+            lid=None
             if layout:lid=layout["id"]
-            else:
+            elif not direct:
                 r=roles[2]
                 lid=c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,*r[:2],model,r[2],json.dumps(r[3]))).lastrowid
             qa=next(x for x in existing if x["id"]==cfg["reviewer_id"])
@@ -624,7 +632,8 @@ def create_design_team(pid,model,qa_model=None,upgrade=False):
             if "layout" not in qa_tools:qa_tools.append("layout")
             if "read" not in qa_tools:qa_tools.append("read")
             c.execute("update agents set model=?,tools=? where project_id=? and id=?",(qa_model,json.dumps(qa_tools),pid,cfg["reviewer_id"]))
-        return {"agents":[aid,lid],"vision_qa":visual,"upgraded":True}
+        return {"agents":[x for x in (aid,lid) if x is not None],"vision_qa":visual,"upgraded":True}
+    if direct:roles=[r for r in roles if r[0]!="Layout Designer"]
     with db() as c:
         c.execute("begin immediate")
         if c.execute("select 1 from agents where project_id=?",(pid,)).fetchone():raise ValueError("Project already has agents")
@@ -767,7 +776,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(model_catalog.action(api,data) if post else model_catalog.catalog(api));return
             if path=="/api/status" and not post:
                 hw=hardware(); m=models()
-                self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1,"runner":runner.status()}); return
+                self.send_json({"hardware":hw,"ollama":m,"ollama_port":OLLAMA_PORT,"parallel":1,"performance":runtime_policy.get(sys.modules[__name__]),"runner":runner.status()}); return
+            if path=="/api/performance":
+                app=sys.modules[__name__]
+                self.send_json(runtime_policy.save(app,data) if post else runtime_policy.get(app));return
             if path=="/api/models/vision" and not post:
                 model=parse_qs(urlparse(self.path).query).get("model",[""])[0]
                 if not model or remote_model(model):raise ValueError("Choose a local model")
@@ -781,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                     name=str(data.get("name","")).strip()
                     if not name: raise ValueError("Project name required")
                     config=project_env.normalize(data.get("environment",{"profile":"general"}))
+                    if config["profile"]=="design":config.setdefault("design_mode","direct")
                     pid=execute("insert into projects(name,description,environment) values(?,?,?)",(name[:100],str(data.get("description",""))[:3000],json.dumps(config)))
                     if data.get("import_path") or data.get("create_workspace") is True:
                         try:

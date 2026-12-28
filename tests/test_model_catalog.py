@@ -87,6 +87,31 @@ class ModelCatalogTests(unittest.TestCase):
         catalog.action(server,{"action":"remove","id":rec["id"],"confirm":True})
         self.assertFalse(catalog.image_installed(server,rec))
 
+    def test_flux_manifest_includes_verified_chat_template(self):
+        import hf_import
+        g=1024**3
+        repo="black-forest-labs/FLUX.2-klein-4B"
+        index={"_class_name":"Flux2KleinPipeline","is_distilled":True,
+               "transformer":["diffusers","Flux2Transformer2DModel"],"vae":["diffusers","AutoencoderKLFlux2"],
+               "text_encoder":["transformers","Qwen3ForCausalLM"],"tokenizer":["transformers","Qwen2TokenizerFast"]}
+        sizes={"model_index.json":400,"transformer/diffusion_pytorch_model.safetensors":7_750_000_000,
+               "vae/diffusion_pytorch_model.safetensors":300_000_000,
+               "text_encoder/model-00001-of-00002.safetensors":4_970_000_000,
+               "text_encoder/model-00002-of-00002.safetensors":3_080_000_000,"tokenizer/chat_template.jinja":4170,
+               "tokenizer/untrusted.py":200}
+        siblings=[{"rfilename":name,"size":size,"blobId":"b"*40,**({"lfs":{"sha256":"a"*64,"size":size}} if name.endswith(".safetensors") else {})} for name,size in sizes.items()]
+        obj={"sha":"a"*40,"siblings":siblings}
+        def fetch(url,*a):return obj if "/api/models/" in url else index
+        with patch.object(hf_import,"json_get",side_effect=fetch),patch.object(server,"hardware",return_value={"gpus":[{"total":16*g}],"ram_available":25*g}):
+            plan=hf_import.inspect(server,repo)
+            self.assertTrue(plan["supported"],plan)
+            paths={f["name"] for f in plan["files"]}
+            self.assertIn("tokenizer/chat_template.jinja",paths)
+            self.assertNotIn("tokenizer/untrusted.py",paths)
+            self.assertFalse(hf_import.inspect(server,"other/flux")["supported"])
+            obj["siblings"]=[x for x in siblings if x["rfilename"]!="tokenizer/chat_template.jinja"]
+            self.assertFalse(hf_import.inspect(server,repo)["supported"])
+
     def test_zimage_fp32_download_vs_bf16_runtime_memory(self):
         import hf_import
         g=1024**3

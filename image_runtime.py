@@ -176,7 +176,7 @@ def ensure_modern(api):
     if not installed(root):raise ValueError("Install the base image runtime first")
     py=root/"venv/bin/python"
     run(api,[root/"uv","pip","install","--python",py,"--upgrade","diffusers==0.39.0","transformers==4.57.6","huggingface-hub==0.36.0","accelerate==1.12.0"],root,"Updating direct image pipeline libraries")
-    run(api,[py,"-c","from diffusers import StableDiffusionXLPipeline,ZImagePipeline,Krea2Pipeline; import torch; assert torch.cuda.is_available()"],root,"Checking modern pipeline support",120)
+    run(api,[py,"-c","from diffusers import StableDiffusionXLPipeline,ZImagePipeline,Krea2Pipeline,Flux2KleinPipeline; import torch; assert torch.cuda.is_available()"],root,"Checking modern pipeline support",120)
     (root/"modern.json").write_text(json.dumps({"version":MODERN_VERSION}))
     shutil.rmtree(root/"cache/uv",ignore_errors=True)
 

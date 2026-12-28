@@ -701,3 +701,32 @@ A malformed visual QA response is a reviewer error, not an artwork
 defect. RootWasp retries the same image review once and then pauses with
 a dedicated notice. Continue retries QA on the preserved outputs, retaining
 valid reviews of earlier images and not requesting a designer revision.
+
+
+### Direct design workflow and inference settings
+
+New design projects default to direct generation: Art Director plans the
+finished raster artwork, Image Artist generates it including requested
+lettering, and Visual QA evaluates actual pixels including typography.
+Vector Designer remains available for vector outputs. In existing projects
+select Environment → Configure → Direct design, then start a **new task**.
+Existing agents and saved tasks are retained; old plans are not silently
+migrated. For precise editable lettering, choose Editable layout and add
+the optional Layout Designer with Upgrade design team. Raster typography
+can contain spelling errors; exact text is not guaranteed by any model.
+
+System → Performance selects Maximum, Balanced (default), or Background.
+The existing single-worker queue and Ollama unload before image inference
+remain in place. Maximum targets 1 GiB headroom; Balanced targets 3 GiB;
+Background targets 4 GiB, uses sequential CPU offload and caps image area
+at 768 × 768 pixels (explicit larger requests are rejected, not resized).
+These are settings for memory management, not GPU clock or utilization
+limits. All modes can reach 100% GPU utilization. Task resource monitoring
+also records available GPU temperature and power draw.
+
+The official public black-forest-labs/FLUX.2-klein-4B Diffusers pipeline
+is accepted by the data-only Hugging Face importer, with BF16 weights,
+CPU offload, four inference steps and optional native reference conditioning.
+Import from the model catalog; no automatic download, cloud inference,
+remote code or ComfyUI. Compatibility estimates are not measured memory
+usage. Quantized Qwen-Image support is not included in this change.

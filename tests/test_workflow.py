@@ -85,6 +85,50 @@ class WorkflowTests(unittest.TestCase):
             return "Generated real art.png"
         return tid,plan,record,root
 
+    def test_direct_design_excludes_legacy_layout_and_reviews_finished_art(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        state=self.state(tid)
+        state["environment"]["design_mode"]="direct"
+        server.execute("update projects set environment=? where id=?",(json.dumps(state["environment"]),self.pid))
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Layout Designer","Typography and composition","local:latest","",json.dumps(["read","write","layout"])))
+        state["agents"][str(aid)]=server.one("select * from agents where id=?",(aid,))
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,record,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertIn("DIRECT DESIGN MODE",self.requests[0]["messages"][-1]["content"])
+        self.assertNotIn('"name": "Layout Designer"',self.requests[0]["messages"][-1]["content"])
+        self.assertIn("DIRECT MODE",self.requests[3]["messages"][0]["content"])
+        self.assertIn("legibility",self.requests[4]["messages"][-1]["content"])
+        self.assertNotIn("Background artwork only",self.requests[4]["messages"][-1]["content"])
+        self.assertIn("Final visual QA",self.state(tid)["steps"][1]["attempts"][0]["review"]["feedback"])
+
+    def test_performance_mode_persists_and_explicit_large_image_is_not_resized(self):
+        import runtime_policy
+        import image_adapter
+        self.assertEqual(runtime_policy.get(server)["mode"],"balanced")
+        policy=runtime_policy.save(server,{"mode":"background"})
+        self.assertEqual(runtime_policy.get(server),policy)
+        self.assertEqual(image_adapter.parameters("model",{"prompt":"Poster"},performance=policy)["width"],768)
+        with self.assertRaises(ValueError):
+            image_adapter.parameters("model",{"prompt":"Poster","width":1024,"height":1024},performance=policy)
+        with self.assertRaises(ValueError):
+            runtime_policy.save(server,{"mode":"unknown"})
+
+    def test_flux_klein_public_index_uses_explicit_allowlist(self):
+        import hf_import
+        index={"_class_name":"Flux2KleinPipeline","is_distilled":True,
+               "scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],
+               "text_encoder":["transformers","Qwen3ForCausalLM"],
+               "tokenizer":["transformers","Qwen2TokenizerFast"],
+               "transformer":["diffusers","Flux2Transformer2DModel"],
+               "vae":["diffusers","AutoencoderKLFlux2"]}
+        self.assertEqual(hf_import.validate_index(index),"Flux2KleinPipeline")
+        index["transformer"]=["custom_module","Flux2Transformer2DModel"]
+        with self.assertRaises(ValueError):
+            hf_import.validate_index(index)
+
     def test_design_no_qa_before_actual_image_and_auto_retry(self):
         tid,plan,record,_=self.design_stage_fixture()
         good='{"verdict":"PASS","feedback":"checked"}'
