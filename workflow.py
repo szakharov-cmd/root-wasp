@@ -1,5 +1,6 @@
 """Persistent, bounded sequential project workflows. No new OS permissions."""
 import json
+import hashlib
 import re
 import time
 import project_env
@@ -180,6 +181,8 @@ def control(api,pid,tid,action,data=None):
                 if aid not in live: raise ValueError("A saved team agent is no longer available")
                 current_tools=set(json.loads(live[aid]["tools"]))
                 snapshot["tools"]=json.dumps([x for x in json.loads(snapshot["tools"]) if x in current_tools])
+                if state.get("attention")=="context_limit" or api.is_context_error(state.get("error","")):
+                    if snapshot["model"]==live[aid]["model"]:snapshot["context"]=live[aid]["context"]
             pending=next((x for x in state["steps"] if x["status"]!="pass"),None)
             if pending:
                 if note:pending["continuation_note"]=note
@@ -327,12 +330,15 @@ def run(api,tid):
         messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."},
                   {"role":"user","content":prompt}]
         if images:messages[-1]["images"]=images
-        msg=api.chat_step(a,messages,[],tid,budget,output_format="json",meter=meter,deadline=deadline,token_limit=token_limit)
+        # Visual QA gets explicit ordered pixels only. Text QA sees reference
+        # metadata, not repeated image payloads on every part or review call.
+        pixels=None if images is not None else agent["id"]!=cfg["reviewer_id"]
+        msg=api.chat_step(a,messages,[],tid,budget,output_format="json",meter=meter,deadline=deadline,token_limit=token_limit,reference_pixels=pixels)
         return (msg.get("content") or "").strip()
     def text_agent(agent,prompt,allow,history=False):
         boundary()
         return api.run_agent(limited_agent(agent,allow),prompt,tid,budget=budget,
-                             meter=meter,deadline=deadline,history_enabled=history)
+                             meter=meter,deadline=deadline,history_enabled=history,**({"reference_pixels":False} if agent["id"]==cfg["reviewer_id"] else {}))
     def report():
         parts=[]
         for step in state["steps"]:
@@ -498,12 +504,30 @@ def run(api,tid):
                             current["review"]={"verdict":"FAIL","code":"user_action","feedback":"Raster output exists, but the configured QA model has no confirmed vision capability. Select a local vision QA model and restart or create a follow-up; inspect the saved image yourself in the meantime."}
                         else:
                             if "visual_review" not in current:
-                                names=", ".join(x[0] for x in visuals)
-                                api.log(tid,"Visual QA: actual output pixels supplied: "+names,"reference",reviewer["id"])
-                                raw=model_json(reviewer,qa_base+"\nThe first attached images are ACTUAL OUTPUTS in order: "+names+". Additional images, if present, are user references, not outputs. Independently assess artwork composition, legibility, quality, adherence to the brief and obvious defects. Do not approve mere geometric validity or a textual description. Return JSON verdict PASS or FAIL and concrete visual feedback. Assess only images supplied.",token_limit=1024,images=[x[1] for x in visuals])
-                                try:current["visual_review"]=review_validate(raw)
-                                except (ValueError,TypeError,KeyError) as e:current["visual_review"]={"verdict":"FAIL","feedback":"Invalid visual QA response: "+str(e)}
-                                current["visual_review"]["images"]=[x[0] for x in visuals]
+                                refs=attachments.vision_references(api,tid)
+                                parts=current.setdefault("visual_parts",[])
+                                # One output at a time; user references remain explicitly
+                                # ordered, all are included. Resume retains completed reviews.
+                                for index,(name,pixels) in enumerate(visuals):
+                                    if any(x["verdict"]!="PASS" for x in parts):break
+                                    fingerprint=hashlib.sha256((pixels+"".join(r[1] for r in refs)).encode()).hexdigest()
+                                    if index<len(parts) and parts[index].get("fingerprint")==fingerprint:continue
+                                    if index<len(parts):del parts[index:]
+                                    boundary()
+                                    api.log(tid,"Visual QA: actual output pixels supplied: "+name,"reference",reviewer["id"])
+                                    brief=(f"Request: {task['prompt'][:3000]}\nStep: {step['task'][:1500]}\nCriteria: {step['criteria'][:1500]}")
+                                    names=", ".join(r[0] for r in refs)
+                                    raw=model_json(reviewer,brief+"\nThe first image is ACTUAL OUTPUT: "+name+
+                                        (". Remaining images are user references in this order: "+names if refs else ". No user reference images.")+
+                                        ". Assess composition, legibility, quality, adherence to the brief and obvious defects in the supplied actual pixels. Previews may be downscaled; do not claim to verify details outside their resolution. Return JSON verdict PASS or FAIL and concrete visual feedback. Use only supplied evidence.",token_limit=768,images=[pixels,*[r[1] for r in refs]])
+                                    try:v=review_validate(raw)
+                                    except (ValueError,TypeError,KeyError) as e:v={"verdict":"FAIL","feedback":"Invalid visual QA response: "+str(e)}
+                                    parts.append({"image":name,"fingerprint":fingerprint,**v});save()
+                                    if v["verdict"]!="PASS":break
+                                bad=next((x for x in parts if x["verdict"]!="PASS"),None)
+                                feedback="\n".join(x["image"]+": "+x["feedback"][:1000] for x in parts)
+                                current["visual_review"]={"verdict":"FAIL" if bad else "PASS","feedback":feedback,"images":[x["image"] for x in parts]}
+                                if bad and bad.get("code"):current["visual_review"]["code"]=bad["code"]
                                 save()
                             v=current["visual_review"]
                             if v["verdict"]!="PASS":current["review"]={**v,"feedback":"Visual QA: "+v["feedback"]}
@@ -559,6 +583,9 @@ def run(api,tid):
                 save()
                 if current["review"].get("code")=="user_action":
                     state["attention"]="user_action";state["phase"]="needs_review";save("needs_review",report());return
+                if current["review"].get("code")=="review_evidence_limit":
+                    current["review"]=None;step["status"]="reviewing"
+                    raise api.ContextOverflow("QA evidence exceeds the configured context. Increase QA context in Team settings, then Continue. Completed work is preserved.")
                 boundary() if step["status"]!="pass" else None
         absent=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
         if absent:
@@ -573,7 +600,8 @@ def run(api,tid):
         state["phase"]="cancelled"; save("cancelled",report())
     except Exception as e:
         state["error"]=str(e)
-        state["attention"]=("call_limit" if "call budget exhausted" in str(e) else
+        state["attention"]=("context_limit" if isinstance(e,api.ContextOverflow) or api.is_context_error(e) else
+                            "call_limit" if "call budget exhausted" in str(e) else
                             "time_limit" if "time limit reached" in str(e).lower() else "execution_error")
         api.log(tid,"Workflow failed: "+str(e))
         save("failed",str(e)+"\n\n"+report())

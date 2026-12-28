@@ -22,16 +22,29 @@ def generate(spec):
     from diffusers import StableDiffusionPipeline,StableDiffusionImg2ImgPipeline,StableDiffusionXLPipeline,StableDiffusionXLImg2ImgPipeline,EulerDiscreteScheduler
     req=json.loads(spec.read_text())
     family=req["family"];meta=req["settings"];reference=req.get("reference")
-    if family not in CONFIGS:raise ValueError("Unsupported checkpoint architecture")
+    if family not in CONFIGS and not family.startswith("pipeline:"):raise ValueError("Unsupported checkpoint architecture")
     if not torch.cuda.is_available():raise RuntimeError("CUDA unavailable")
     classes={"SDXL":(StableDiffusionXLPipeline,StableDiffusionXLImg2ImgPipeline),"SD1":(StableDiffusionPipeline,StableDiffusionImg2ImgPipeline)}
-    cls=classes[family][bool(reference)]
-    kwargs={"config":str(pathlib.Path(req["config"])/family),"local_files_only":True,"torch_dtype":torch.float16}
-    if family=="SD1":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
-    pipe=cls.from_single_file(req["checkpoint"],**kwargs)
-    pipe.scheduler=EulerDiscreteScheduler.from_config(pipe.scheduler.config)
+    if family.startswith("pipeline:"):
+        import diffusers
+        cls_name=family.split(":",1)[1]
+        if cls_name not in ("StableDiffusionPipeline","StableDiffusionXLPipeline","ZImagePipeline","Krea2Pipeline"):raise ValueError("Unsupported pipeline")
+        if reference and cls_name in ("ZImagePipeline","Krea2Pipeline"):raise ValueError("Text-to-image only")
+        cls=getattr(diffusers,cls_name)
+        kwargs={"local_files_only":True,"torch_dtype":torch.bfloat16 if cls_name in ("ZImagePipeline","Krea2Pipeline") else torch.float16,"use_safetensors":True}
+        if cls_name=="StableDiffusionPipeline":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
+        pipe=cls.from_pretrained(req["checkpoint"],**kwargs)
+        if reference:
+            img_cls=StableDiffusionXLImg2ImgPipeline if cls_name=="StableDiffusionXLPipeline" else StableDiffusionImg2ImgPipeline
+            pipe=img_cls.from_pipe(pipe)
+    else:
+        cls=classes[family][bool(reference)]
+        kwargs={"config":str(pathlib.Path(req["config"])/family),"local_files_only":True,"torch_dtype":torch.float16}
+        if family=="SD1":kwargs.update(safety_checker=None,feature_extractor=None,requires_safety_checker=False)
+        pipe=cls.from_single_file(req["checkpoint"],**kwargs)
+        pipe.scheduler=EulerDiscreteScheduler.from_config(pipe.scheduler.config)
     pipe.enable_model_cpu_offload()
-    pipe.vae.enable_tiling()
+    if hasattr(pipe.vae,"enable_tiling"):pipe.vae.enable_tiling()
     args={"prompt":meta["prompt"],"negative_prompt":meta["negative"],"num_inference_steps":meta["steps"],"guidance_scale":meta["cfg"],"generator":torch.Generator(device="cpu").manual_seed(meta["seed"])}
     if reference:
         with Image.open(reference) as im:args["image"]=ImageOps.fit(im.convert("RGB"),(meta["width"],meta["height"]),method=Image.Resampling.LANCZOS)

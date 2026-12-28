@@ -241,9 +241,44 @@ def execute_code(agent, tid, name, args, permissions, deadline):
         response["output"]=clean if len(clean)<=6000 else clean[:3000]+"\n[... full log saved in task ...]\n"+clean[-3000:]
     return json.dumps(response,ensure_ascii=False)
 
-def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None):
+class ContextOverflow(ValueError):
+    """Provider rejected the input, rather than a bad model verdict."""
+
+def is_context_error(error):
+    text=str(error).lower()
+    return "ollama http 400" in text and (
+        "prompt is longer than the context length" in text or
+        "prompt too long" in text or "context length exceeded" in text or
+        "prompt length exceeds" in text or "exceeds the context length" in text)
+
+def larger_context(agent,context):
+    # Escalate only once per call, at most to 32K and only with positive
+    # hardware headroom. Never silently force CPU offload or downsize the prompt.
+    if context>=32768:return None
+    target=min(context*2,32768)
+    try:
+        info=ollama("/api/show",{"model":agent["model"]},timeout=5).get("model_info",{})
+        lengths=[v for k,v in info.items() if k.endswith(".context_length") and isinstance(v,int) and not isinstance(v,bool) and v>0 and not k.startswith(("clip.","vision."))]
+        if lengths and target>max(lengths):return None
+        local=models()
+        m=next((x for x in local["models"] if x["name"]==agent["model"]),None)
+        if not m or not m.get("size"):return None
+        hw=hardware()
+        loaded=sum(x.get("size_vram",0) or 0 for x in local.get("running",[]) if x.get("name")==agent["model"] or x.get("model")==agent["model"])
+        gpus=[{"free":max(0,min(g.get("total",0)-1024**3,g.get("free",0)+(loaded if len(hw.get("gpus",[]))==1 else 0)))} for g in hw.get("gpus",[])]
+        if not gpus:return None
+        estimate=compatibility(m["size"],target,{"gpus":gpus,"ram_available":hw["ram_available"]})
+        if estimate["status"]=="likely":return target
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):pass
+    return None
+
+def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=None, deadline=None, token_limit=None, reference_pixels=True):
     """Retry incomplete model turns without redoing completed tool calls."""
-    messages=attachments.model_messages(sys.modules[__name__],agent,tid,messages)
+    api=sys.modules[__name__]
+    if reference_pixels is not None:
+        messages=attachments.model_messages(api,agent,tid,messages) if reference_pixels else attachments.model_messages(api,agent,tid,messages,include_pixels=False)
+    messages=attachments.preview_messages(api,messages,768)
+    preview_retry=False;context_retry=False
     context=agent["context"]
     initial=min(4096,max(1024,context//4))
     maximum=min(8192,max(initial,context//2))
@@ -255,7 +290,9 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
     # multi-agent workflow use their fast mode by default; an administrator
     # may opt into reasoning via STUDIO_QWEN_THINK=1.
     qwen=bool(re.search(r"(?:^|/)qwen3(?:\.5)?(?::|$)",agent["model"],re.I))
-    for attempt,limit in enumerate(limits):
+    attempt=0
+    while attempt<len(limits):
+        limit=limits[attempt]
         check_stop(tid)
         remaining=600 if deadline is None else min(600,deadline-time.monotonic())
         if remaining<=0: raise ValueError("Workflow time limit reached")
@@ -274,10 +311,26 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
             with jobs.context(tid,lambda: check_stop(tid)):
                 response=ollama("/api/chat",req,timeout=remaining)
             check_stop(tid)
-        except Exception:
+        except Exception as e:
             if meter: meter(agent,{"seconds":time.monotonic()-started})
             log(tid,f"{agent['name']}: model interrupted or failed","model_end",agent["id"],duration=time.monotonic()-started)
-            raise
+            if not is_context_error(e):raise
+            check_stop(tid)
+            if not preview_retry:
+                preview_retry=True
+                smaller=attachments.preview_messages(api,messages,512)
+                if smaller!=messages:
+                    messages=smaller
+                    log(tid,f"{agent['name']}: context overflow; retry with smaller image previews (originals preserved)")
+                    continue
+            if not context_retry:
+                context_retry=True
+                target=larger_context(agent,context)
+                if target:
+                    log(tid,f"{agent['name']}: context overflow; retry {context//1024}K → {target//1024}K without dropping evidence")
+                    context=target
+                    continue
+            raise ContextOverflow(f"{agent['name']}: prompt exceeds the available {context//1024}K context. Increase this agent's context in Team settings (if memory and model support it), then Continue. Completed work is preserved. Original Ollama error: {e}") from e
         if meter:
             meter(agent,{"seconds":time.monotonic()-started,
                          "eval_count":response.get("eval_count"),"prompt_eval_count":response.get("prompt_eval_count")})
@@ -295,6 +348,7 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
             return msg
         if attempt+1<len(limits):
             log(tid,f"{agent['name']}: incomplete response; retrying same step with {maximum} tokens (completed tool results retained)")
+            attempt+=1
             continue
         raise ValueError(
             f"{agent['name']}: incomplete model response after retry "
@@ -303,7 +357,7 @@ def chat_step(agent, messages, tools, tid, budget, output_format=None, meter=Non
             "Try a more focused task or a larger context.")
     raise ValueError("Unreachable model response state")
 
-def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, deadline=None, history_enabled=True):
+def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, deadline=None, history_enabled=True, reference_pixels=True):
     check_stop(tid)
     if budget is None: budget=[36]
     if depth>2 or agent["id"] in chain: raise ValueError("Delegation depth or cycle limit")
@@ -336,7 +390,7 @@ def run_agent(agent, prompt, tid, depth=0, chain=(), budget=None, meter=None, de
     for step in range(max(1,budget[0]+1)):
         check_stop(tid)
         log(tid,f"{agent['name']}: model step {step+1} ({agent['model']})")
-        msg=chat_step(agent,messages,tools,tid,budget,meter=meter,deadline=deadline)
+        msg=chat_step(agent,messages,tools,tid,budget,meter=meter,deadline=deadline,reference_pixels=reference_pixels)
         calls=msg.get("tool_calls") or []
         if not calls:
             answer=msg.get("content","").strip()

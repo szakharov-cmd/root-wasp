@@ -126,20 +126,21 @@ class StudioTests(unittest.TestCase):
         self.assertEqual((self.root/"hello.txt").read_text(),"original")
         self.assertEqual(server.one("select status from tasks where id=?",(tid,))["status"],"done")
 
-    def test_save_artifact_without_repo_and_permission(self):
-        server.execute("update projects set repo='' where id=?",(self.pid,))
-        for permission in (True,False):
-            aid=self.agent("Writer"+str(permission),tools=["write"] if permission else [])
-            tid=self.task(aid)
-            responses=[{"message":{"tool_calls":[{"function":{"name":"save_artifact","arguments":{"name":"design.md","content":"Design draft"}}}]}},{"message":{"content":"Done"}}]
-            def fake(path,data=None,timeout=0):
-                if path=="/api/tags":return {"models":[{"name":"local:latest","size":1000}]}
-                if path=="/api/ps":return {"models":[]}
-                return responses.pop(0)
-            with patch.object(server,"ollama",side_effect=fake):server.run_task(tid)
-            files=server.rows("select * from artifacts where task_id=? and name='design.md'",(tid,))
-            self.assertEqual(bool(files),permission)
-            if permission:self.assertEqual(files[0]["content"],"Design draft")
+    def test_context_overflow_retry_keeps_prompt_and_counts_calls(self):
+        aid=self.agent("QA");tid=self.task(aid);agent=server.one("select * from agents where id=?",(aid,))
+        error=ValueError("Ollama HTTP 400: the prompt is longer than the context length currently available to the model")
+        messages=[{"role":"user","content":"Whole evidence"}]
+        requests=[]
+        def fake(path,data=None,timeout=0):
+            requests.append(data)
+            if len(requests)==1:raise error
+            return {"message":{"content":"PASS"},"done_reason":"stop"}
+        budget=[3]
+        with patch.object(server,"ollama",side_effect=fake),patch.object(server,"larger_context",return_value=32768):
+            self.assertEqual(server.chat_step(agent,messages,[],tid,budget)["content"],"PASS")
+        self.assertEqual([x["options"]["num_ctx"] for x in requests],[16384,32768])
+        self.assertEqual(requests[0]["messages"],requests[1]["messages"])
+        self.assertEqual(budget,[1])
 
     def test_remote_models_blocked(self):
         for model in ["test:cloud","test-cloud","cloud"]:

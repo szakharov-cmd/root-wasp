@@ -165,6 +165,21 @@ def install_runtime(api):
     (root/"ready.json").write_text(json.dumps({"version":VERSION}))
     shutil.rmtree(root/"cache/uv",ignore_errors=True)
 
+MODERN_VERSION="diffusers-0.39.0-transformers-4.57.6"
+def modern_installed(root):
+    try:return installed(root) and json.loads((root/"modern.json").read_text())["version"]==MODERN_VERSION
+    except (OSError,ValueError,KeyError):return False
+
+def ensure_modern(api):
+    root,_=paths(api)
+    if modern_installed(root):return
+    if not installed(root):raise ValueError("Install the base image runtime first")
+    py=root/"venv/bin/python"
+    run(api,[root/"uv","pip","install","--python",py,"--upgrade","diffusers==0.39.0","transformers==4.57.6","huggingface-hub==0.36.0","accelerate==1.12.0"],root,"Updating direct image pipeline libraries")
+    run(api,[py,"-c","from diffusers import StableDiffusionXLPipeline,ZImagePipeline,Krea2Pipeline; import torch; assert torch.cuda.is_available()"],root,"Checking modern pipeline support",120)
+    (root/"modern.json").write_text(json.dumps({"version":MODERN_VERSION}))
+    shutil.rmtree(root/"cache/uv",ignore_errors=True)
+
 def download_model(api):
     root,models=paths(api);models.mkdir(parents=True,exist_ok=True)
     final=models/MODEL

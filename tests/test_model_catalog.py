@@ -62,6 +62,38 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(set(c["models"][0]["tags"]),{"llm","vision","visual","thinking","coding","tools"})
         self.assertIn("image-generation",c["models"][1]["tags"])
 
+    def test_hf_url_pipeline_inspection_and_download(self):
+        import hf_import, time
+        index={"_class_name":"ZImagePipeline","transformer":["diffusers","ZImageTransformer2DModel"],"vae":["diffusers","AutoencoderKL"],"text_encoder":["transformers","Qwen3Model"]}
+        payloads={"model_index.json":json.dumps(index).encode(),"transformer/diffusion_pytorch_model.safetensors":b"transformer","vae/diffusion_pytorch_model.safetensors":b"vae","text_encoder/model.safetensors":b"encoder"}
+        siblings=[{"rfilename":name,"size":len(raw),**({"lfs":{"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}} if name.endswith(".safetensors") else {})} for name,raw in payloads.items()]
+        obj={"sha":"a"*40,"siblings":siblings,"pipeline_tag":"text-to-image"}
+        hw={"gpus":[{"total":16*1024**3}],"ram_available":27*1024**3}
+        def fetch(url,*a):return obj if "/api/models/" in url else index
+        def receive(api,url,dest,limit,stage,sha):
+            name=url.split("/resolve/"+obj["sha"]+"/")[1];dest.write_bytes(payloads[name])
+        with patch.object(hf_import,"json_get",side_effect=fetch),patch.object(server,"hardware",return_value=hw),patch.object(image_runtime,"supported",return_value=(True,16*1024**3)),patch.object(image_runtime,"install_runtime"),patch.object(image_runtime,"ensure_modern"),patch.object(image_runtime,"download",side_effect=receive),patch.object(image_runtime.shutil,"disk_usage",return_value=type("Disk",(),{"free":100*1024**3})()):
+            plan=catalog.action(server,{"action":"inspect_hf","repo":"https://huggingface.co/test/z-image"})
+            self.assertTrue(plan["supported"],plan)
+            self.assertEqual(plan["pipeline"],"ZImagePipeline")
+            catalog.action(server,{"action":"hf_auto","repo":"test/z-image","confirm":True})
+            until=time.monotonic()+3
+            while catalog.busy(server) and time.monotonic()<until:time.sleep(.02)
+            self.assertEqual(catalog.job(server)["status"],"ready",catalog.job(server))
+        rec=catalog.image_records(server)[1]
+        self.assertEqual(rec["family"],"pipeline:ZImagePipeline")
+        self.assertTrue(catalog.image_installed(server,rec))
+        self.assertEqual((catalog.model_path(server,rec)/"model_index.json").read_bytes(),payloads["model_index.json"])
+        catalog.action(server,{"action":"remove","id":rec["id"],"confirm":True})
+        self.assertFalse(catalog.image_installed(server,rec))
+
+    def test_gated_and_unsafe_pipeline_not_downloaded(self):
+        import hf_import
+        with patch.object(hf_import,"json_get",return_value={"sha":"a"*40,"gated":"auto","pipeline_tag":"text-to-image"}):
+            plan=catalog.action(server,{"action":"inspect_hf","repo":"krea/Krea-2-Turbo"})
+            self.assertTrue(plan["gated"]);self.assertFalse(plan["supported"])
+            with self.assertRaisesRegex(ValueError,"license"):catalog.action(server,{"action":"hf_auto","repo":"krea/Krea-2-Turbo","confirm":True})
+        with self.assertRaisesRegex(ValueError,"Unsupported pipeline component"):hf_import.validate_index({"_class_name":"ZImagePipeline","transformer":["os","system"]})
     def test_source_validation(self):
         self.assertEqual(catalog.hf_language("https://huggingface.co/owner/repo","Q4_K_M"),"hf.co/owner/repo:Q4_K_M")
         for bad in ("https://example.com/owner/repo","https://huggingface.co/owner/repo?token=secret","owner/../repo","owner/repo/resolve/main"):

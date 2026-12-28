@@ -92,6 +92,17 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stderr.decode(errors="replace"))
             info=vector_adapter.validate_output(target,fmt,args)
             self.assertEqual(info["format"],fmt)
+    def test_vision_preview_keeps_original(self):
+        try:import PIL
+        except ImportError:self.skipTest("Optional Pillow unavailable")
+        raw=png(1024,768);encoded=base64.b64encode(raw).decode()
+        messages=[{"role":"user","content":"evidence","images":[encoded]}]
+        actual=attachments.preview_messages(server,messages,512)
+        preview=base64.b64decode(actual[0]["images"][0])
+        self.assertEqual(attachments.dimensions(preview)[1:],(512,384))
+        self.assertEqual(messages[0]["images"],[encoded])
+        self.assertEqual(actual[0]["content"],"evidence")
+
     def test_attachment_vision_scope_and_purge(self):
         aid=self.agent(self.pid,[]);tid=self.task(self.pid,aid,"done")
         refs=attachments.prepare({"attachments":[{"name":"reference.png","data":base64.b64encode(png()).decode()}]})

@@ -68,8 +68,8 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
         if not image_model:raise ValueError("Assign a graphic model to the agent in Team settings, or choose one for manual generation.")
         record=model_catalog.resolve_image(api,image_model,require_runtime=True)
         path=model_catalog.model_path(api,record)
-        family=model_catalog.checkpoint_family(path) if record["id"]!=model_catalog.BASE_ID else "SDXL"
-        if family not in ("SDXL","SD1"):raise ValueError("Direct generation supports full SDXL and SD 1.x checkpoints only")
+        family=record["family"] if record["family"].startswith("pipeline:") else model_catalog.checkpoint_family(path) if record["id"]!=model_catalog.BASE_ID else "SDXL"
+        if not model_catalog.supported_family(family):raise ValueError("Unsupported graphic model architecture")
         target=game.path(api,root,args["output"])
         if target.suffix.lower()!=".png":raise ValueError("Choose a relative PNG output path")
         old_digest=replacement_digest(api,tid,root,target,args)
@@ -85,7 +85,11 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
             if idx>len(refs):raise ValueError("Task reference index unavailable")
             reference=refs[idx-1]["data"]
         if reference:attachments.dimensions(reference)
+        if reference and family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline"):raise ValueError("This pipeline currently supports text-to-image only; use a SD/SDXL model for img2img")
         meta=parameters(record["filename"],args,bool(reference))
+        if family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline") and "turbo" in record["repo"].lower():
+            meta["steps"]=9 if family=="pipeline:ZImagePipeline" else 8
+            meta["cfg"]=0.0
         meta["model_id"]=record["id"];meta["backend"]="diffusers"
         check();release_ollama(api);check()
         runtime_root,_=image_runtime.paths(api)

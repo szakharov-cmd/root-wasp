@@ -82,7 +82,7 @@ class WorkflowTests(unittest.TestCase):
         server.workspace.rename(server,self.pid,new,"Manual rename")
         plan=json.loads(self.plan());plan["title"]="Color correction"
         # Skip actual vision request in this test, while retaining the attachment.
-        with self.fake_model([json.dumps(plan),"changed",'{"verdict":"PASS","feedback":"ok"}']), patch.object(server.attachments,"model_messages",side_effect=lambda a,b,c,m:m):
+        with self.fake_model([json.dumps(plan),"changed",'{"verdict":"PASS","feedback":"ok"}']), patch.object(server.attachments,"model_messages",side_effect=lambda a,b,c,m,**kw:m):
             workflow.run(server,new)
         self.assertEqual(self.task(new)["title"],"Manual rename")
         self.assertEqual(self.task(tid)["status"],"done")
@@ -265,6 +265,39 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("cross-part consistency",json.dumps(self.requests[-1]))
         self.assertEqual("".join(workflow.split_review(work,20000)),work)
         self.assertEqual(self.state(tid)["metrics"][str(self.ids["Developer"])]["calls"],1)
+
+    def test_context_failure_resume_uses_new_context_without_reexecuting(self):
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False})
+        tid=self.create()
+        def overflow():raise ValueError("Ollama HTTP 400: the prompt is longer than the context length currently available to the model")
+        with self.fake_model([self.plan(),"completed art",overflow]),patch.object(server,"larger_context",return_value=None):
+            workflow.run(server,tid)
+        self.assertEqual(self.state(tid)["attention"],"context_limit")
+        self.assertEqual(self.state(tid)["steps"][0]["attempts"][0]["work"],"completed art")
+        server.execute("update agents set context=32768 where id=?",(self.ids["QA"],))
+        workflow.control(server,self.pid,tid,"resume")
+        with self.fake_model(['{"verdict":"PASS","feedback":"verified"}']):workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done")
+        self.assertEqual(self.requests[-1]["options"]["num_ctx"],32768)
+        self.assertEqual(self.state(tid)["metrics"][str(self.ids["Developer"])]["calls"],1)
+
+    def test_visual_review_one_output_with_references_and_text_without_pixels(self):
+        import base64
+        from test_adapters import png
+        server.execute("update projects set environment=? where id=?",(json.dumps({"profile":"design"}),self.pid))
+        workflow.save_team(server,self.pid,{**self.cfg,"approval":False})
+        tid=self.create()
+        ref=base64.b64encode(png(16,16)).decode()
+        with server.db() as c:server.attachments.store(c,tid,[("ref.png","image/png",16,16,png(16,16))])
+        outputs=[("first.png",base64.b64encode(png(32,32)).decode()),("second.png",base64.b64encode(png(48,48)).decode())]
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([self.plan(),"completed",good,good,good]),patch.object(server.attachments,"vision",return_value=True),patch.object(workflow.image_adapter,"visual_outputs",return_value=outputs):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertEqual(self.requests[-3]["messages"][-1]["images"],[outputs[0][1],ref])
+        self.assertEqual(self.requests[-2]["messages"][-1]["images"],[outputs[1][1],ref])
+        self.assertNotIn("images",self.requests[-1]["messages"][-1])
+        self.assertEqual(len(self.state(tid)["steps"][0]["attempts"][0]["visual_parts"]),2)
 
     def test_legacy_long_result_retry_qa_not_developer(self):
         workflow.save_team(server,self.pid,{**self.cfg,"approval":False,"max_rounds":1})
