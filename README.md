@@ -686,3 +686,18 @@ Real QA revisions still require a new verified artifact; replacement is
 limited to unchanged same-task tool outputs. Repeated identical missing
 files or blocked tool responses stop early. The timeline distinguishes
 platform retries from actual agent handoffs.
+
+### Stage-scoped visual QA
+
+For intermediate generated backgrounds followed by a typography/layout
+step (including a Vector Designer), visual QA has a mandatory artwork-only
+scope. Missing final text and typography/layout concerns are deferred;
+actual image defects still block the stage. Verified artwork is not
+subjected to a second, global text QA check. Final layout retains its
+independent checks. Older incomplete background attempts are re-reviewed
+once with the corrected scope instead of regenerating their files.
+
+A malformed visual QA response is a reviewer error, not an artwork
+defect. RootWasp retries the same image review once and then pauses with
+a dedicated notice. Continue retries QA on the preserved outputs, retaining
+valid reviews of earlier images and not requesting a designer revision.

@@ -158,7 +158,7 @@ def control(api,pid,tid,action,data=None):
         elif action in ("resume","extend") and status in ("needs_review","failed","paused","interrupted"):
             cfg=state["config"]
             pending=next((x for x in state["steps"] if x["status"]!="pass"),None)
-            exhausted_rounds=bool(pending and pending["attempts"] and pending["attempts"][-1].get("review") and len(pending["attempts"])>=cfg["max_rounds"])
+            exhausted_rounds=bool(pending and pending["attempts"] and pending["attempts"][-1].get("review") and pending["attempts"][-1]["review"].get("code")!="qa_response_invalid" and len(pending["attempts"])>=cfg["max_rounds"])
             if action=="resume":
                 # Renew only an exhausted limit. Each confirmation remains bounded,
                 # while lifetime usage and all accepted work are retained.
@@ -189,11 +189,11 @@ def control(api,pid,tid,action,data=None):
                 if note:pending["continuation_note"]=note
                 attempts=pending["attempts"]
                 last=attempts[-1] if attempts else None
-                if last and last.get("work") and last.get("review") and not note:
+                if last and last.get("work") and last.get("review") and (not note or last["review"].get("code")=="qa_response_invalid"):
                     review=last["review"]
                     # Older releases rejected long artifacts without asking QA.
                     # Re-review that exact immutable result rather than coding again.
-                    if review.get("code") in ("review_limit","execution_infrastructure") or review.get("feedback","").startswith("Result is too long to review safely"):
+                    if review.get("code") in ("review_limit","execution_infrastructure","qa_response_invalid") or review.get("feedback","").startswith("Result is too long to review safely"):
                         last.setdefault("review_history",[]).append(review)
                         last["review"]=None
                         if review.get("code")=="execution_infrastructure":last.pop("execution_review",None)
@@ -349,6 +349,11 @@ def step_contracts(state,env):
         agent=agents[str(step["agent_id"])]
         if env["profile"]=="design" and kind!="text" and "layout" in permissions(step) and (agent["name"]=="Layout Designer" or agent["role"]=="Typography and composition"):
             step["requires_layout"]=True
+    if env["profile"]=="design":
+        for art in steps:
+            later=background_layouts(state,art)
+            if later and art["id"] not in later[0]["depends_on"]:
+                later[0]["depends_on"].append(art["id"])
     # Old plans specified only final paths. Route them to the stage that can
     # produce them, never to a later text-only summary.
     assigned={p for step in steps for p in step["outputs"]}
@@ -381,6 +386,67 @@ def step_contracts(state,env):
                         art["task"]+="\nFinal export "+path+" belongs to the downstream layout stage; produce only the background."
                         layout["task"]+="\nExport final composition to "+path+" after creating the editable SVG."
 
+
+BACKGROUND_REVIEW_VERSION = 1
+
+def is_layout_stage(state,step):
+    if step["output_kind"]=="text":return False
+    agent=state["agents"][str(step["agent_id"])]
+    perms=set(json.loads(agent["tools"]))
+    return bool(step.get("requires_layout") or (
+        {"layout","inkscape"}&perms and "image_generation" not in perms and
+        re.search(r"typograph|layout|typeset|типограф|компонов|макет|в[её]рст",step["title"]+" "+step["task"]+" "+agent["role"],re.I)))
+
+def background_layouts(state,step):
+    if state.get("environment",{}).get("profile")!="design" or step["output_kind"]!="image" or is_layout_stage(state,step):
+        return []
+    agent=state["agents"][str(step["agent_id"])]
+    if "image_generation" not in json.loads(agent["tools"]):return []
+    return [later for later in state["steps"][state["steps"].index(step)+1:] if is_layout_stage(state,later)]
+
+def background_stage(state,step):
+    """A raster producer before a separately planned typography/composition step."""
+    return bool(background_layouts(state,step))
+
+BACKGROUND_SCOPE = (
+    "Background artwork only. This is a PRE-TYPOGRAPHY intermediate asset, not the finished design. "
+    "Review ONLY the actual artwork: visual subject, composition, colors, image defects, reference fidelity "
+    "and adequate negative space for later text. No final letters, title, copy, font, kerning, text alignment, "
+    "text legibility, editable text layers or final layout/export are required now. Their absence is intentional. "
+    "Reject accidental pseudo-lettering as an artwork defect, not absence of typography. "
+    "The full brief and planner's criteria are context only; any later-phase requirements MUST be deferred. "
+    "This scope takes priority over the agent's general role and every conflicting criterion."
+)
+
+def clear_review_cache(attempt):
+    for key in ("visual_review","visual_parts","adapter_review","review_parts","review_total"):
+        attempt.pop(key,None)
+
+def visual_review_validate(text,background=False):
+    result=review_validate(text)
+    if not background or result["verdict"]=="PASS" or result.get("code")=="user_action":return result
+    issues=parse_json(text).get("issues")
+    categories={"artwork","composition","color","reference","negative_space","pseudo_text","image_defect","typography","final_layout"}
+    if not isinstance(issues,list) or not issues or any(not isinstance(x,dict) or x.get("category") not in categories or not isinstance(x.get("feedback"),str) or not x["feedback"].strip() for x in issues):
+        raise ValueError("Background FAIL needs categorized, concrete visual issues")
+    blocking=[x["feedback"] for x in issues if x["category"] not in ("typography","final_layout")]
+    if not blocking:return {"verdict":"PASS","feedback":"Typography/final-layout observations deferred to the downstream layout stage."}
+    return {"verdict":"FAIL","feedback":"; ".join(blocking)[:12000]}
+
+def migrate_background_review(state,step):
+    """One-time re-review of pre-update rejects; never discard their image."""
+    if not background_stage(state,step) or step["status"]=="pass" or not step["attempts"]:return
+    current=step["attempts"][-1]
+    if current.get("background_review_version")==BACKGROUND_REVIEW_VERSION:return
+    review=current.get("review") or {}
+    if current.get("work") and not step.get("continuation_note") and review.get("code") not in ("missing_outputs","dependency_changed","user_action","qa_response_invalid"):
+        if review:current.setdefault("review_history",[]).append(review)
+        current["review"]=None
+        current["scope_recheck"]=True
+        step.pop("revision_after",None)
+        clear_review_cache(current)
+        step["status"]="reviewing"
+    current["background_review_version"]=BACKGROUND_REVIEW_VERSION
 
 def tool_arguments(api,agent,tid,name,args):
     """Enforce the already approved design stage's canonical output paths."""
@@ -431,7 +497,7 @@ def tool_arguments(api,agent,tid,name,args):
                 if len(matches)==1 and "/" not in path:args[key]=matches[0]
     previous=step["attempts"][-2]["review"] if len(step["attempts"])>1 else None
     own=any(f["name"]==canonical and f["agent_id"]==agent["id"] and f["verified"] and f.get("record_id",0)>stage_baseline(step,step["attempts"][-1]) for f in files if f.get("agent_id") is not None)
-    if own and (step.get("revision_after") is not None or previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action")):
+    if own and (step.get("revision_after") is not None or previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action","qa_response_invalid")):
         args["replace"]=True
     return args
 
@@ -444,7 +510,7 @@ def stage_check(api,task,step,current):
     attempts=step.get("attempts",[])
     previous=attempts[-2].get("review") if len(attempts)>1 and current is attempts[-1] else None
     revision_after=step.get("revision_after")
-    if revision_after is None and previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action"):
+    if revision_after is None and not current.get("scope_recheck") and previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action","qa_response_invalid"):
         revision_after=current.get("artifact_after",0)
         step["revision_after"]=revision_after
     if revision_after is not None and not any(f.get("record_id",0)>revision_after for f in items):
@@ -563,13 +629,13 @@ def run(api,tid):
             m["input_tokens"]+=int(event.get("prompt_eval_count") or 0)
             m["seconds"]+=float(event.get("seconds") or 0)
         save()
-    def model_json(agent,prompt,token_limit=2048,images=None):
+    def model_json(agent,prompt,token_limit=2048,images=None,scope=""):
         boundary()
         # Explicit JSON mode, no delegation or writes during planning/review.
         installed={x["name"] for x in api.models()["models"]}
         if agent["model"] not in installed: raise ValueError("Configured local model unavailable: "+agent["model"])
         a=limited_agent(agent,())
-        messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."},
+        messages=[{"role":"system","content":"You are "+a["name"]+" ("+a["role"]+"). "+a["prompt"]+"\nIn this phase return only the requested JSON object. No tools or delegation."+("\nMANDATORY STAGE SCOPE: "+scope if scope else "")},
                   {"role":"user","content":prompt}]
         if images:messages[-1]["images"]=images
         # Visual QA gets explicit ordered pixels only. Text QA sees reference
@@ -588,7 +654,7 @@ def run(api,tid):
             if step["attempts"]:
                 last=step["attempts"][-1]
                 if last.get("work"): parts.append(last["work"])
-                if last.get("review"): parts.append(("**Output validation:** " if last["review"].get("code")=="missing_outputs" else "**QA "+last["review"]["verdict"]+":** ")+last["review"]["feedback"])
+                if last.get("review"): parts.append(("**Output validation:** " if last["review"].get("code")=="missing_outputs" else "**QA response invalid (review pending):** " if last["review"].get("code")=="qa_response_invalid" else "**QA "+last["review"]["verdict"]+":** ")+last["review"]["feedback"])
         return "\n\n".join(parts)
     try:
         api.log(tid,"Workflow started","task_start",leader["id"])
@@ -614,7 +680,7 @@ def run(api,tid):
                     '\nReturn JSON: {"title":"Short semantic title in user language","requires_files":true,"outputs":["deliverables/file.svg"],"steps":[{"id":"s1","agent_id":2,"title":"Title","task":"Instructions","criteria":"Acceptance criteria","output_kind":"files","outputs":["deliverables/file.svg"],"depends_on":[]}]}'
                     "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. For each step set output_kind to text (concept/brief only, no files), files (actual saved files), or image (actual raster output from a tool), and outputs to exact paths produced by THIS step. Assign all final paths to the actual producing steps. Assign file-producing steps to agents with appropriate permissions. Image Artist must call generate_image and produce a real PNG, not merely a prompt or description. Vector Designer must create actual editable files. Never ask QA to inspect files on concept-only steps. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
             if env["profile"]=="design" and any("layout" in json.loads(a["tools"]) for a in allowed.values()):
-                prompt+="\nDESIGN TYPOGRAPHY WORKFLOW: for any poster, cover, banner or illustration requiring exact text, assign Image Artist a text-free background PNG with space for type; assign Layout Designer a dependent files step producing an editable SVG using compose_layout on that actual background. All required text must be Unicode text layers, not synthetic letters in generated art. Export PNG/PDF if requested, while keeping SVG as an editable output. Review background solely on art and available text space; review typography in downstream layout. Use Vector Designer for purely vector work. For text-free illustrations omit layout."
+                prompt+="\nDESIGN TYPOGRAPHY WORKFLOW: for any poster, cover, banner or illustration requiring exact text, assign Image Artist a text-free background PNG with space for type; assign Layout Designer a dependent files step producing an editable SVG using compose_layout on that actual background. All required text must be Unicode text layers, not synthetic letters in generated art. Export PNG/PDF if requested, while keeping SVG as an editable output. Review background solely on art and available text space; review typography in downstream layout. Never include final wording, typography, or layout acceptance criteria in the background stage. Make layout explicitly depend on the background stage. Use Vector Designer for purely vector work. For text-free illustrations omit layout."
             if env["profile"]=="design":
                 prompt+=f"\nUse unique new design output paths under deliverables/task-{tid}/ unless the user explicitly requires a different path. Reuse the exact same relative path in outputs, stage instructions and dependency references. Only the background stage generates its PNG; final artwork with text is exported by the layout stage."
             prompt+=workspace.context_prompt(task)
@@ -660,6 +726,14 @@ def run(api,tid):
         reviewer=agents[str(cfg["reviewer_id"])]
         for step in state["steps"]:
             if step["status"]=="pass": continue
+            migrate_background_review(state,step)
+            if step["attempts"] and not step.get("continuation_note"):
+                old=step["attempts"][-1];review=old.get("review") or {}
+                if old.get("work") and "Invalid visual QA response:" in review.get("feedback","") and not old.get("invalid_visual_recheck"):
+                    old.setdefault("review_history",[]).append(review)
+                    old["review"]=None;old["invalid_visual_recheck"]=True;old["scope_recheck"]=True
+                    clear_review_cache(old);step.pop("revision_after",None);step["status"]="reviewing"
+            save()
             boundary()
             for dep in step["depends_on"]:
                 if not any(x["id"]==dep and x["status"]=="pass" for x in state["steps"]):
@@ -681,8 +755,8 @@ def run(api,tid):
                         state["phase"]="needs_review"; state["attention"]="round_limit"; save("needs_review",report()); return
                     attempts.append({"work":"","review":None,"artifact_after":api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"],"execution_after":api.one("select coalesce(max(id),0) as last from execution_runs where task_id=?",(tid,))["last"]})
                 current=attempts[-1]
-                layout_later=env["profile"]=="design" and step["output_kind"]=="image" and any(
-                    step["id"] in x["depends_on"] and "layout" in json.loads(agents[str(x["agent_id"])]["tools"]) for x in state["steps"])
+                layout_later=background_stage(state,step)
+                if layout_later:current["background_review_version"]=BACKGROUND_REVIEW_VERSION
                 if not current["work"]:
                     step["status"]="working"; save()
                     previous="\n".join(
@@ -707,7 +781,7 @@ def run(api,tid):
                         pending=[p for p in step["outputs"] if p not in names]
                         if names:prompt+="\nVerified files already created by this stage (preserve unless actual QA requests a revision): "+", ".join(sorted(names))
                         if pending:prompt+="\nStill missing: "+", ".join(pending)+". Create only missing outputs. Do not generate existing files again."
-                        if step.get("revision_after") is not None or len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed","user_action"):prompt+="\nActual QA requested revision: use replace=true for your own recorded file when changing it. Keep unaffected files."
+                        if step.get("revision_after") is not None or len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed","user_action","qa_response_invalid"):prompt+="\nActual QA requested revision: use replace=true for your own recorded file when changing it. Keep unaffected files."
 
                     if step["output_kind"] in ("files","image"):prompt+="\nActual file creation is required at THIS step. Use the available file creation/export tools, wait for their success, then report concrete saved paths. A textual promise is not an output."
                     if step["output_kind"]=="image":prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
@@ -760,7 +834,7 @@ def run(api,tid):
                 elif step["output_kind"]=="text":qa_base+="\nThis is a concept/text-only stage. Review the text and criteria only; no file or image is expected until a later production step. Do not review nonexistent files or reject this stage for missing downstream outputs."
                 else:qa_base+="\nNo actual output files were verified for this step. Review only the text evidence; do not claim to inspect nonexistent files."
 
-                if layout_later:qa_base+="\nBackground artwork only: final typography belongs to a later stage. Do not reject for absent requested letters; check space and absence of fake lettering."
+                if layout_later:qa_base+="\n"+BACKGROUND_SCOPE
                 layers=[{"path":f["name"],"texts":f["text_layers"]} for f in items if f.get("text_layers")]
                 if layers:qa_base+="\nActual hash-verified editable text layers: "+json.dumps(layers,ensure_ascii=False)[:3000]+". Check exact required wording, case and punctuation; visual appearance requires actual rendered pixels."
                 if step.get("continuation_note"):qa_base+="\nUser clarification: "+step["continuation_note"]
@@ -831,14 +905,28 @@ def run(api,tid):
                                     if index<len(parts):del parts[index:]
                                     boundary()
                                     api.log(tid,"Visual QA: actual output pixels supplied: "+name,"reference",reviewer["id"])
-                                    brief=(f"Request: {task['prompt'][:3000]}\nStep: {step['task'][:1500]}\nCriteria: {step['criteria'][:1500]}")
-                                    if layout_later:brief+="\nBackground artwork only; typography is added in a later layout stage. Check negative space and absence of accidental pseudo-text, not final letters."
+                                    brief=(f"Request (overall context): {task['prompt'][:3000]}\nStep: {step['task'][:1500]}\nCriteria: {step['criteria'][:1500]}")
+                                    if layout_later:brief+="\n"+BACKGROUND_SCOPE
                                     names=", ".join(r[0] for r in refs)
-                                    raw=model_json(reviewer,brief+"\nThe first image is ACTUAL OUTPUT: "+name+
-                                        (". Remaining images are user references in this order: "+names if refs else ". No user reference images.")+
-                                        ". Assess composition, legibility, quality, adherence to the brief and obvious defects in the supplied actual pixels. Previews may be downscaled; do not claim to verify details outside their resolution. Return JSON verdict PASS or FAIL and concrete visual feedback. Use only supplied evidence.",token_limit=768,images=[pixels,*[r[1] for r in refs]])
-                                    try:v=review_validate(raw)
-                                    except (ValueError,TypeError,KeyError) as e:v={"verdict":"FAIL","feedback":"Invalid visual QA response: "+str(e)}
+                                    visual_prompt=brief+"\nThe first image is ACTUAL OUTPUT: "+name+(
+                                        ". Remaining images are user references in this order: "+names if refs else ". No user reference images.")
+                                    visual_prompt+=(
+                                        ". Assess actual artwork quality, composition, negative space and visible defects only." if layout_later else
+                                        ". Assess composition, legibility, quality, adherence to the brief and obvious defects in the supplied actual pixels.")
+                                    visual_prompt+=" Previews may be downscaled; do not claim to verify details outside their resolution. Return JSON verdict PASS or FAIL and nonempty feedback. Use only supplied evidence."
+                                    if layout_later:visual_prompt+=' For FAIL include issues: [{"category":"artwork|composition|color|reference|negative_space|pseudo_text|image_defect|typography|final_layout","feedback":"concrete visible issue"}]. Use exact single category values. Typography and final_layout are deferred and do not block this stage. Only FAIL for actual in-scope artwork defects.'
+                                    v=None
+                                    for retry in range(2):
+                                        raw=model_json(reviewer,visual_prompt+('\nYour previous response was invalid. Return exactly one JSON object with verdict, feedback and required issue categories. Do not return prose or markdown.' if retry else ""),token_limit=1024,images=[pixels,*[r[1] for r in refs]],scope=BACKGROUND_SCOPE if layout_later else "")
+                                        try:
+                                            v=visual_review_validate(raw,layout_later)
+                                            break
+                                        except (ValueError,TypeError,KeyError) as e:
+                                            api.log(tid,"Invalid visual QA response; retry review only: "+str(e),"output_check",reviewer["id"])
+                                    if v is None:
+                                        current["review"]={"verdict":"FAIL","code":"qa_response_invalid","feedback":"Visual QA could not return a valid review for "+name+" after two attempts. Existing output is preserved. Continue to retry QA only; no designer revision was requested."}
+                                        step["status"]="reviewing";state["attention"]="qa_response_invalid";state["phase"]="needs_review"
+                                        save("needs_review",report());return
                                     parts.append({"image":name,"fingerprint":fingerprint,**v});save()
                                     if v["verdict"]!="PASS":break
                                 bad=next((x for x in parts if x["verdict"]!="PASS"),None)
@@ -848,7 +936,12 @@ def run(api,tid):
                                 save()
                             v=current["visual_review"]
                             if v["verdict"]!="PASS":current["review"]={**v,"feedback":"Visual QA: "+v["feedback"]}
-                            else:qa_base+="\nRecorded visual QA of "+", ".join(v["images"])+": "+v["feedback"][:2500]
+                            else:
+                                qa_base+="\nRecorded visual QA of "+", ".join(v["images"])+": "+v["feedback"][:2500]
+                                if layout_later:
+                                    # File validation and actual pixel review are sufficient for this
+                                    # intermediate asset. Never ask a global text QA to judge final type.
+                                    current["review"]={**v,"feedback":"Background visual QA: "+v["feedback"]}
                 if current.get("review") is None:
                     # Reserve room for reviewer instructions, response and JSON overhead.
                     # This is intentionally a conservative character estimate, not an

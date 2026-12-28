@@ -114,12 +114,82 @@ class WorkflowTests(unittest.TestCase):
             result=json.loads(server.execute_code(state["agents"][str(aid)],tid,"compose_layout",{"source":"art.png","output":"poster.svg","layers":[{"text":"Привет!","x":16,"y":16,"size":8,"anchor":"middle"}]},["read","write","layout"],None))
             self.assertEqual(result["status"],"completed",result)
             return "Saved poster.svg"
-        with self.fake_model([json.dumps(plan),"concept",good,record,good,good,compose,good]),patch.object(server.attachments,"vision",return_value=True),patch.object(server.game,"managed",return_value=root):
+        with self.fake_model([json.dumps(plan),"concept",good,record,good,compose,good]),patch.object(server.attachments,"vision",return_value=True),patch.object(server.game,"managed",return_value=root):
             workflow.run(server,tid)
         self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
         self.assertIn("Background artwork only",self.requests[4]["messages"][-1]["content"])
         self.assertIn("Привет!",self.requests[-1]["messages"][-1]["content"])
         self.assertEqual(self.state(tid)["steps"][-1]["attempts"][-1]["verified_outputs"],["poster.svg"])
+
+    def test_background_defers_typography_even_with_vector_layout_and_bad_planner_criteria(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Vector Designer","Editable graphics","local:latest","",json.dumps(["read","write","inkscape"])))
+        state=self.state(tid);state["agents"][str(aid)]=server.one("select * from agents where id=?",(aid,))
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        plan["steps"][1]["criteria"]="Final exact typography, readable headline"
+        # Deliberately omit the dependency and use a Vector Designer, as some models do.
+        plan["steps"][-1].update(agent_id=aid,title="Compose Layout with Typography",task="Add actual text",criteria="Exact editable text",output_kind="files",outputs=["poster.svg"],depends_on=["concept"])
+        plan["outputs"].append("poster.svg")
+        good='{"verdict":"PASS","feedback":"checked"}'
+        premature=json.dumps({"verdict":"FAIL","feedback":"No headline","issues":[{"category":"typography","feedback":"No headline"}]})
+        def compose():
+            server.artifact(tid,"saved:poster","poster.svg","deliverable",'<svg xmlns="http://www.w3.org/2000/svg"><text>Headline</text></svg>',aid)
+            return "Saved poster.svg"
+        with self.fake_model([json.dumps(plan),"concept",good,record,premature,compose,good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        art=self.state(tid)["steps"][1]
+        self.assertEqual(len(art["attempts"]),1)
+        self.assertIn("deferred",art["attempts"][0]["review"]["feedback"])
+        self.assertIn("art",self.state(tid)["steps"][-1]["depends_on"])
+        self.assertIn("MANDATORY STAGE SCOPE",self.requests[4]["messages"][0]["content"])
+        self.assertNotIn("Background artwork only",self.requests[-1]["messages"][-1]["content"])
+
+    def test_invalid_visual_qa_retries_and_resume_preserves_image(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,record,'{"verdict":"maybe"}','not JSON']),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        state=self.state(tid);art=state["steps"][1]
+        self.assertEqual(state["attention"],"qa_response_invalid")
+        self.assertEqual(len(art["attempts"]),1)
+        self.assertNotIn("revision_after",art)
+        self.assertTrue((root/"art.png").exists())
+        workflow.control(server,self.pid,tid,"resume")
+        before=len(self.requests)
+        with self.fake_model([good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertEqual(len(self.state(tid)["steps"][1]["attempts"]),1)
+        self.assertIn("images",self.requests[before]["messages"][-1])
+
+    def test_old_invalid_visual_qa_restores_review_without_regeneration(self):
+        tid,plan,record,root=self.design_stage_fixture(rounds=1)
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,record,'bad','bad']),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        state=self.state(tid);art=state["steps"][1];current=art["attempts"][0]
+        # Simulate the previous release, which interpreted malformed JSON as a defect.
+        current["review"]={"verdict":"FAIL","feedback":"Visual QA: art.png: Invalid visual QA response: bad response"}
+        current["visual_review"]=current["review"].copy()
+        current["visual_parts"]=[{"image":"art.png","verdict":"FAIL","feedback":"Invalid visual QA response: bad response"}]
+        art["status"]="fail"
+        art["revision_after"]=server.one("select max(id) as last from artifacts where task_id=?",(tid,))["last"]
+        server.execute("update team_runs set state=? where task_id=?",(json.dumps(state),tid))
+        workflow.control(server,self.pid,tid,"resume")
+        before=len(self.requests)
+        with self.fake_model([good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertEqual(len(self.state(tid)["steps"][1]["attempts"]),1)
+        self.assertIn("images",self.requests[before]["messages"][-1])
+
+    def test_background_actual_visual_defect_is_not_deferred(self):
+        verdict=workflow.visual_review_validate(json.dumps({"verdict":"FAIL","feedback":"Two issues","issues":[{"category":"typography","feedback":"Missing title"},{"category":"image_defect","feedback":"Corrupt subject"}]}),True)
+        self.assertEqual(verdict,{"verdict":"FAIL","feedback":"Corrupt subject"})
+        with self.assertRaises(ValueError):
+            workflow.visual_review_validate('{"verdict":"FAIL","feedback":"Missing title"}',True)
 
     def test_design_partial_images_survive_retry(self):
         import hashlib
