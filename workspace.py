@@ -45,6 +45,9 @@ def init(c):
         cpu real, ram_used integer, ram_total integer, gpu real, vram_used integer, vram_total integer);
       create index if not exists resource_samples_task on resource_samples(task_id,id);
     """)
+    for field in ("gpu_temperature","gpu_power"):
+        if field not in {r[1] for r in c.execute("pragma table_info(resource_samples)")}:
+            c.execute(f"alter table resource_samples add column {field} real")
     # Recover the retained journal and existing text outputs once, without touching repositories.
     for t in c.execute("select id,logs,result,agent_id,created from tasks").fetchall():
         if not c.execute("select 1 from workspace_events where task_id=? limit 1",(t["id"],)).fetchone():
@@ -240,18 +243,26 @@ def sample(previous):
     current=cpu_ticks(); cpu=None
     if current and previous and current[0]>previous[0]:
         cpu=round(max(0,min(100,100*(1-(current[1]-previous[1])/(current[0]-previous[0])))),1)
-    ram_used=ram_total=gpu=vram_used=vram_total=None
+    ram_used=ram_total=gpu=vram_used=vram_total=gpu_temperature=gpu_power=None
     try:
         mem={k:int(v.split()[0])*1024 for k,v in (line.split(":",1) for line in pathlib.Path("/proc/meminfo").read_text().splitlines())}
         ram_total=mem["MemTotal"]; ram_used=ram_total-mem["MemAvailable"]
     except (OSError,ValueError,KeyError): pass
     try:
-        out=subprocess.check_output(["nvidia-smi","--query-gpu=utilization.gpu,memory.used,memory.total","--format=csv,noheader,nounits"],text=True,timeout=1.5)
-        gpus=[tuple(map(int,line.split(","))) for line in out.strip().splitlines()]
+        out=subprocess.check_output(["nvidia-smi","--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw","--format=csv,noheader,nounits"],text=True,timeout=1.5)
+        gpus=[line.split(",") for line in out.strip().splitlines()]
         if gpus:
-            gpu=max(x[0] for x in gpus); vram_used=sum(x[1] for x in gpus)*1048576; vram_total=sum(x[2] for x in gpus)*1048576
+            gpu=max(int(x[0]) for x in gpus); vram_used=sum(int(x[1]) for x in gpus)*1048576; vram_total=sum(int(x[2]) for x in gpus)*1048576
+            def values(index):
+                result=[]
+                for x in gpus:
+                    try:result.append(float(x[index]))
+                    except (IndexError,ValueError):pass
+                return result
+            temps,powers=values(3),values(4)
+            gpu_temperature=max(temps) if temps else None;gpu_power=sum(powers) if powers else None
     except (OSError,ValueError,subprocess.SubprocessError): pass
-    return current,(cpu,ram_used,ram_total,gpu,vram_used,vram_total)
+    return current,(cpu,ram_used,ram_total,gpu,vram_used,vram_total,gpu_temperature,gpu_power)
 
 def monitor(api):
     previous=cpu_ticks()
@@ -263,6 +274,6 @@ def monitor(api):
             previous,values=sample(previous)
             with api.db() as c:
                 for t in active:
-                    c.execute("""insert into resource_samples(task_id,time,cpu,ram_used,ram_total,gpu,vram_used,vram_total)
-                                 select id,?,?,?,?,?,?,? from tasks where id=? and status='running'""",(time.time(),*values,t["id"]))
+                    c.execute("""insert into resource_samples(task_id,time,cpu,ram_used,ram_total,gpu,vram_used,vram_total,gpu_temperature,gpu_power)
+                                 select id,?,?,?,?,?,?,?,?,? from tasks where id=? and status='running'""",(time.time(),*values,t["id"]))
         except Exception as e: print("Resource monitor:",e,flush=True)

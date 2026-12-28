@@ -11,6 +11,7 @@ import base64
 import attachments
 import game
 import image_runtime
+import runtime_policy
 
 MAX_IMAGE=12*1024**2
 MAX_SECONDS=600
@@ -27,11 +28,14 @@ def number(args,key,default,low,high,integer=False):
     if isinstance(x,bool) or not isinstance(x,(int,float)) or not low<=x<=high or (integer and not isinstance(x,int)):raise ValueError("Invalid "+key)
     return x
 
-def parameters(checkpoint,args,reference=False):
+def parameters(checkpoint,args,reference=False,performance=None):
     prompt=args.get("prompt");negative=args.get("negative","")
     if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>4000 or not isinstance(negative,str) or len(negative)>2000:raise ValueError("Invalid image prompt")
-    w=number(args,"width",1024,256,1536,True);h=number(args,"height",1024,256,1536,True)
+    mode=(performance or {}).get("mode","balanced")
+    default=768 if mode=="background" else 1024
+    w=number(args,"width",default,256,1536,True);h=number(args,"height",default,256,1536,True)
     if w%64 or h%64 or w*h>1572864:raise ValueError("Dimensions must be multiples of 64, at most 1.5 Mi pixels")
+    if mode=="background" and w*h>768*768:raise ValueError("Background performance mode limits image area to 768 x 768 pixels. Request smaller dimensions or change System performance mode; output was not resized.")
     return {"width":w,"height":h,"seed":number(args,"seed",secrets.randbits(32),0,4294967295,True),
             "steps":number(args,"steps",26,8,50,True),"cfg":number(args,"cfg",6,1,12),
             "denoise":number(args,"denoise",.65,.15,.95) if reference else 1.0,
@@ -92,10 +96,14 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
             reference=refs[idx-1]["data"]
         if reference:attachments.dimensions(reference)
         if reference and family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline"):raise ValueError("This pipeline currently supports text-to-image only; use a SD/SDXL model for img2img")
-        meta=parameters(record["filename"],args,bool(reference))
+        performance=runtime_policy.get(api)
+        meta=parameters(record["filename"],args,bool(reference),performance)
         if family in ("pipeline:ZImagePipeline","pipeline:Krea2Pipeline") and "turbo" in record["repo"].lower():
             meta["steps"]=9 if family=="pipeline:ZImagePipeline" else 8
             meta["cfg"]=0.0
+        if family=="pipeline:Flux2KleinPipeline":
+            meta["steps"]=4;meta["cfg"]=1.0
+            if reference:meta["denoise"]=None  # native reference conditioning, no strength parameter
         meta["model_id"]=record["id"];meta["backend"]="diffusers"
         check();release_ollama(api);check()
         runtime_root,_=image_runtime.paths(api)
@@ -103,7 +111,7 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
             work=pathlib.Path(tmp);ref=None
             if reference:
                 ref=work/"reference";ref.write_bytes(reference)
-            raw=image_runtime.generate(api,{"checkpoint":str(path),"family":family,"config":str(runtime_root/"configs"),"settings":meta,"reference":str(ref) if ref else None},work,cancel,limit)
+            raw=image_runtime.generate(api,{"checkpoint":str(path),"family":family,"config":str(runtime_root/"configs"),"settings":meta,"performance":performance,"reference":str(ref) if ref else None},work,cancel,limit)
         mime,w,h=attachments.dimensions(raw)
         if mime!="image/png" or (w,h)!=(meta["width"],meta["height"]):raise ValueError("Generated PNG dimensions do not match request")
         check()

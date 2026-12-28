@@ -8,8 +8,8 @@ import urllib.parse
 import urllib.request
 
 GIB=1024**3
-PIPELINES={"StableDiffusionPipeline":"SD1","StableDiffusionXLPipeline":"SDXL","ZImagePipeline":"ZImage","Krea2Pipeline":"Krea2"}
-COMPONENTS={"UNet2DConditionModel","AutoencoderKL","AutoencoderKLQwenImage","CLIPTextModel","CLIPTextModelWithProjection","CLIPTokenizer","CLIPTokenizerFast","CLIPImageProcessor","StableDiffusionSafetyChecker","EulerDiscreteScheduler","EulerAncestralDiscreteScheduler","DDIMScheduler","DDPMScheduler","PNDMScheduler","DPMSolverMultistepScheduler","LMSDiscreteScheduler","FlowMatchEulerDiscreteScheduler","ZImageTransformer2DModel","Krea2Transformer2DModel","Qwen3Model","Qwen3VLModel","Qwen2Tokenizer","Qwen2TokenizerFast","AutoTokenizer","PreTrainedTokenizerFast"}
+PIPELINES={"StableDiffusionPipeline":"SD1","StableDiffusionXLPipeline":"SDXL","ZImagePipeline":"ZImage","Krea2Pipeline":"Krea2","Flux2KleinPipeline":"Flux2Klein"}
+COMPONENTS={"UNet2DConditionModel","AutoencoderKL","AutoencoderKLQwenImage","CLIPTextModel","CLIPTextModelWithProjection","CLIPTokenizer","CLIPTokenizerFast","CLIPImageProcessor","StableDiffusionSafetyChecker","EulerDiscreteScheduler","EulerAncestralDiscreteScheduler","DDIMScheduler","DDPMScheduler","PNDMScheduler","DPMSolverMultistepScheduler","LMSDiscreteScheduler","FlowMatchEulerDiscreteScheduler","ZImageTransformer2DModel","Krea2Transformer2DModel","Flux2Transformer2DModel","AutoencoderKLFlux2","Qwen3ForCausalLM","Qwen3Model","Qwen3VLModel","Qwen2Tokenizer","Qwen2TokenizerFast","AutoTokenizer","PreTrainedTokenizerFast"}
 FOLDERS={"scheduler","unet","vae","text_encoder","text_encoder_2","tokenizer","tokenizer_2","feature_extractor","safety_checker","transformer"}
 def json_get(url,max_bytes=8*1024**2):
     with urllib.request.urlopen(url,timeout=20) as r:
@@ -46,7 +46,7 @@ def manifest_for(obj,index):
         if not is_weight and size>32*1024**2:raise ValueError("Oversized configuration file: "+name)
         if is_weight:weights[parts[0]]=weights.get(parts[0],0)+size
         files.append({"name":name,"size":size,"sha256":sha if re.fullmatch(r"[a-f0-9]{64}",sha) else "","blob":blob if re.fullmatch(r"[a-f0-9]{40}",blob) else ""})
-    required={"vae","text_encoder","transformer" if index["_class_name"] in ("ZImagePipeline","Krea2Pipeline") else "unet"}
+    required={"vae","text_encoder","transformer" if index["_class_name"] in ("ZImagePipeline","Krea2Pipeline","Flux2KleinPipeline") else "unet"}
     if index.get("text_encoder_2") not in (None,[None,None]):required.add("text_encoder_2")
     if not required.issubset(weights) or not any(f["name"]=="model_index.json" for f in files):raise ValueError("Repository does not contain a complete supported unquantized safetensors pipeline")
     if len(files)>300 or sum(f["size"] for f in files)>100*GIB:raise ValueError("Pipeline exceeds managed download limits")
@@ -93,7 +93,9 @@ def inspect(api,repo):
     if "model_index.json" in names:
         try:
             index=json_get("https://huggingface.co/"+repo+"/resolve/"+revision+"/model_index.json",128*1024)
-            cls=validate_index(index);files,weights=manifest_for(obj,index)
+            cls=validate_index(index)
+            if cls=="Flux2KleinPipeline" and repo.casefold()!="black-forest-labs/flux.2-klein-4b":raise ValueError("Only official public FLUX.2 Klein 4B is initially supported; other variants are not validated")
+            files,weights=manifest_for(obj,index)
             total=sum(x["size"] for x in files)
             profile=memory_profile(repo,cls,files)
             result.update(kind="pipeline",pipeline=cls,family=PIPELINES[cls],size=total,files=files,**profile,hardware_ok=hardware_ok(profile,api.hardware()))
