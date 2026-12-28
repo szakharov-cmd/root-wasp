@@ -302,7 +302,7 @@ function artifactList(items){
 function nameFor(t,id){return t?.workflow?.participants?.[String(id)]?.name||roleName(id)}
 function journalList(events,project=false){
   if(!events.length)return '<div class="empty compact">Событий пока нет.</div>';
-  return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='output_check'?'Проверка файлов':e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+taskNumber(e)+'</button>':'')+'</span></div>').join('')+'</div>';
+  return '<div class="journal">'+events.slice().reverse().map(e=>'<div class="journal-row"><time>'+E(new Date(e.time*1000).toLocaleTimeString('ru-RU'))+'</time><span class="event-label">'+E(e.kind==='output_retry'?'Повтор этапа':e.kind==='output_check'?'Проверка файлов':e.kind==='handoff'?'Передача':e.kind==='execution'?'Код':e.kind.startsWith('model')?'LLM':e.kind==='stop'?'Стоп':'Событие')+'</span><span>'+E(e.message)+(project?' <button class="inline-link" data-open-task="'+e.task_id+'" data-task-tab="logs">#'+taskNumber(e)+'</button>':'')+'</span></div>').join('')+'</div>';
 }
 function liveAgents(t){
   const active=new Set();for(const e of t.events||[]){if(e.kind==='model_start')active.add(e.agent_id);else if(['model_end','agent_done'].includes(e.kind))active.delete(e.agent_id)}

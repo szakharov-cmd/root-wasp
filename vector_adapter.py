@@ -1,5 +1,6 @@
 """Inkscape CLI adapter: self-contained, original/user-supplied SVG to PNG/PDF/EPS."""
 import json
+import hashlib
 import os
 import pathlib
 import re
@@ -154,20 +155,33 @@ def validate_output(path,fmt,args):
     elif not head.startswith(b"%!PS-Adobe-") or b"EPSF" not in head:raise ValueError("Invalid EPS output")
     return info
 
-def execute(api,pid,tool,args,permissions,deadline,cancel):
+def execute(api,pid,tool,args,permissions,deadline,cancel,*,tid=None):
     start=time.monotonic();result={"tool":tool,"status":"error","exit_code":None,"test_count":0,"output":""}
     try:
         root=api.project_repo(pid)
         source=api.path_for(root,args["source"])
         if source.suffix.lower()!=".svg" or not source.is_file():raise ValueError("Choose an SVG file in the project")
         raw,geometry=svg_data(source)
-        target=None;fmt=None
+        target=None;fmt=None;old_digest=None;source_digest=hashlib.sha256(raw).hexdigest()
         if tool=="inkscape_export":
             root=game.managed(api,pid)
             target=api.path_for(root,args["output"])
             fmt=args.get("format")
             if fmt not in FORMATS or target.suffix.lower()!="."+fmt:raise ValueError("Output extension must match PNG, PDF or EPS")
-            if target.exists():raise ValueError("Output already exists; choose a different filename")
+            if target.exists():
+                if tid is None or api.one("select mode from tasks where id=?",(tid,))["mode"]!="workflow" or not target.is_file() or target.stat().st_size>MAX_OUTPUT:
+                    raise ValueError("Output already exists; choose a different filename")
+                digest=hashlib.sha256(target.read_bytes()).hexdigest();rel=str(target.relative_to(root))
+                record=None
+                for a in api.rows("select content from artifacts where task_id=? and kind='export' order by id desc",(tid,)):
+                    record=next((f for f in json.loads(a["content"]) if f.get("path")==rel),None)
+                    if record is not None:break
+                if not record or record.get("adapter")!="inkscape" or record.get("sha256")!=digest:
+                    raise ValueError("Existing export is not an unchanged output from this task; choose a new path")
+                settings={k:v for k,v in args.items() if k not in ("source","output","format","replace")}
+                if args.get("replace") is not True and record.get("source_sha256")==source_digest and record.get("settings")==settings:
+                    return {**result,"status":"completed","exit_code":0,"reused":True,"duration":round(time.monotonic()-start,3),"output":"Already exported and verified: "+rel}
+                old_digest=digest
             opts=export_options(args,fmt)
         elif tool!="inkscape_inspect":raise ValueError("Unknown Inkscape operation")
         engine=selected(api,pid);bwrap=shutil.which("bwrap")
@@ -208,13 +222,23 @@ def execute(api,pid,tool,args,permissions,deadline,cancel):
                     metadata=validate_output(candidate,fmt,args)
                     if cancel():raise ValueError("Operation cancelled before saving output")
                     target=api.path_for(root,args["output"]);target.parent.mkdir(parents=True,exist_ok=True)
-                    # Exclusive create, never overwrite a file even if it appeared meanwhile.
-                    fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
-                    try:
-                        with os.fdopen(fd,"wb") as dst,candidate.open("rb") as src:shutil.copyfileobj(src,dst)
-                    except Exception:target.unlink(missing_ok=True);raise
-                    metadata["settings"]={k:v for k,v in args.items() if k not in ("source","output","format")}
+                    if old_digest:
+                        if not target.is_file() or target.stat().st_size>MAX_OUTPUT or hashlib.sha256(target.read_bytes()).hexdigest()!=old_digest:raise ValueError("Original export changed during rendering")
+                        fd,tmp=tempfile.mkstemp(prefix=".rootwasp-vector-",dir=target.parent)
+                        try:
+                            with os.fdopen(fd,"wb") as dst,candidate.open("rb") as src:shutil.copyfileobj(src,dst)
+                            os.replace(tmp,target)
+                        finally:pathlib.Path(tmp).unlink(missing_ok=True)
+                    else:
+                        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+                        try:
+                            with os.fdopen(fd,"wb") as dst,candidate.open("rb") as src:shutil.copyfileobj(src,dst)
+                        except Exception:target.unlink(missing_ok=True);raise
+                    metadata["settings"]={k:v for k,v in args.items() if k not in ("source","output","format","replace")}
                     metadata["source"]=str(source.relative_to(root))
+                    metadata["source_sha256"]=source_digest
+                    metadata["sha256"]=hashlib.sha256(target.read_bytes()).hexdigest()
+                    metadata["adapter"]="inkscape"
                     result["files"]=[{"path":str(target.relative_to(root)),**metadata}]
                     result["output"]+="\nExport verified: "+json.dumps(result["files"][0])
                 else:result["output"]="SVG geometry: "+json.dumps(geometry)+"\nObject bounds:\n"+result["output"]

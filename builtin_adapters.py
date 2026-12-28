@@ -35,13 +35,13 @@ register(Adapter("godot","Godot 4","godot","godot","Godot: проверка пр
 register(Adapter("inkscape","Inkscape 1.x","design","inkscape","Inkscape: проверка SVG и экспорт",
     "Create editable SVG through project file tools, inspect actual geometry and export files using a native sandboxed renderer.",
     (Tool("inkscape_inspect","Inspect an actual self-contained SVG, return page dimensions and object bounds; technical inspection, not visual QA.",{"source":S},("source",),("read",),True,True),
-     Tool("inkscape_export","Export a self-contained SVG into a new PNG, PDF or EPS file inside managed project. Use actual relative paths. For exact PNG dimensions provide width and height; aspect ratio must match. Never overwrite.",{
+     Tool("inkscape_export","Export a self-contained SVG into a new PNG, PDF or EPS file inside managed project. Use actual relative paths. For exact PNG dimensions provide width and height; aspect ratio must match. In workflows only, replace=true revises an unchanged export from this same task; other files are never overwritten.",{
          "source":S,"output":S,"format":enum(("png","pdf","eps"),"png"),"area":enum(("page","drawing"),"page"),
          "dpi":I(36,600,96),"width":I(1,8192),"height":I(1,8192),"background":S,
-         "opacity":{"type":"number","minimum":0,"maximum":1},"pdf_version":enum(("1.4","1.5")),"text_to_path":{"type":"boolean"}
+         "opacity":{"type":"number","minimum":0,"maximum":1},"pdf_version":enum(("1.4","1.5")),"text_to_path":{"type":"boolean"},"replace":{"type":"boolean"}
          },("source","output","format"),("read","write"),True)),
     vector_adapter.status,vector_adapter.execute,vector_adapter.configure,
-    "Create original editable SVG files using write_file. Export actual files using inkscape_export, inspect via inkscape_inspect. SVG must be self-contained; external links and active content are not supported. Report actual output paths and metadata. No visual QA or Adobe .ai export.",("global",)))
+    "Create original editable SVG files using write_file. Export actual files using inkscape_export, inspect via inkscape_inspect. SVG must be self-contained; external links and active content are not supported. Report actual output paths and metadata. No visual QA or Adobe .ai export.",("global",),True))
 
 register(Adapter("layout","Текст и вёрстка","design","layout","Редактируемые текстовые слои",
     "Built-in deterministic SVG compositor; embeds existing artwork and renders exact Unicode text as editable layers. No additional runtime.",

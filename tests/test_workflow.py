@@ -121,6 +121,70 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Привет!",self.requests[-1]["messages"][-1]["content"])
         self.assertEqual(self.state(tid)["steps"][-1]["attempts"][-1]["verified_outputs"],["poster.svg"])
 
+    def test_design_partial_images_survive_retry(self):
+        import hashlib
+        from test_adapters import png
+        tid,plan,record,root=self.design_stage_fixture(rounds=3)
+        plan["steps"][1]["outputs"].append("second.png");plan["outputs"].append("second.png")
+        good='{"verdict":"PASS","feedback":"checked"}'
+        def second():
+            data=png(48,48);(root/"second.png").write_bytes(data)
+            server.artifact(tid,"export:second","manifest.json","export",json.dumps([{"path":"second.png","size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"adapter":"image_generation"}]),self.ids["Developer"])
+            return "Generated second.png only"
+        with self.fake_model([json.dumps(plan),"concept",good,record,second,good,good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        art=self.state(tid)["steps"][1]
+        self.assertEqual(art["attempts"][0]["verified_outputs"],["art.png"])
+        self.assertEqual(set(art["attempts"][1]["verified_outputs"]),{"art.png","second.png"})
+        self.assertIn("Still missing: second.png",self.requests[4]["messages"][-1]["content"])
+        handoffs=server.rows("select * from workspace_events where task_id=? and kind='handoff' and target_id=?",(tid,self.ids["Developer"]))
+        self.assertEqual(len(handoffs),1)
+        self.assertEqual(len(server.rows("select * from workspace_events where task_id=? and kind='output_retry'",(tid,))),1)
+
+    def test_design_repeated_identical_missing_files_stops_early(self):
+        tid,plan,_,_=self.design_stage_fixture(rounds=5)
+        good='{"verdict":"PASS","feedback":"checked"}'
+        with self.fake_model([json.dumps(plan),"concept",good,"no file","still no file"]):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"needs_review")
+        state=self.state(tid)
+        self.assertEqual(len(state["steps"][1]["attempts"]),2)
+        self.assertIn("No progress",state["steps"][1]["attempts"][-1]["review"]["feedback"])
+
+    def test_design_foreign_file_preserved_and_canonical_tool_path(self):
+        import hashlib
+        from test_adapters import png
+        tid,plan,_,root=self.design_stage_fixture()
+        foreign=png(16,16);(root/"art.png").write_bytes(foreign)
+        good='{"verdict":"PASS","feedback":"checked"}'
+        canonical=f"deliverables/task-{tid}/art.png"
+        def saved():
+            agent=self.state(tid)["agents"][str(self.ids["Developer"])]
+            args=workflow.tool_arguments(server,agent,tid,"generate_image",{"output":"arbitrary.png","prompt":"art"})
+            self.assertEqual(args["output"],canonical)
+            data=png(32,32);dest=root/canonical;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
+            server.artifact(tid,"export:canonical","manifest.json","export",json.dumps([{"path":canonical,"size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"adapter":"image_generation"}]),self.ids["Developer"])
+            return "Saved "+canonical
+        with self.fake_model([json.dumps(plan),"concept",good,saved,good,good,"summary",good]),patch.object(server.attachments,"vision",return_value=True):
+            workflow.run(server,tid)
+        self.assertEqual(self.task(tid)["status"],"done",self.task(tid)["result"])
+        self.assertEqual((root/"art.png").read_bytes(),foreign)
+        self.assertEqual(self.state(tid)["expected_outputs"],[canonical])
+
+    def test_hybrid_final_png_assigned_to_layout_not_artist(self):
+        tid,plan,_,_=self.design_stage_fixture()
+        art=plan["steps"][1];art["outputs"]=["deliverables/ad_bg.png","ad_image.png"]
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Layout Designer","Typography and composition","local:latest","",json.dumps(["read","write","layout","inkscape"])))
+        plan["steps"][-1].update(agent_id=aid,output_kind="files",outputs=["deliverables/ad.svg"])
+        state=self.state(tid);state["agents"][str(aid)]=server.one("select * from agents where id=?",(aid,))
+        state["steps"]=workflow.plan_validate(json.dumps(plan),{int(k):v for k,v in state["agents"].items()})
+        state["expected_outputs"]=["deliverables/ad_bg.png","deliverables/ad_image.png","deliverables/ad.svg"]
+        workflow.step_contracts(state,state["environment"])
+        self.assertEqual(state["steps"][1]["outputs"],["deliverables/ad_bg.png"])
+        self.assertEqual(set(state["steps"][2]["outputs"]),{"deliverables/ad_image.png","deliverables/ad.svg"})
+        self.assertEqual(state["steps"][2]["output_kind"],"image")
+
     def test_design_stale_or_other_agent_file_does_not_unlock_qa(self):
         tid,plan,record,root=self.design_stage_fixture(rounds=1)
         record() # recorded earlier, before the actual producing attempt

@@ -98,8 +98,19 @@ def execute(api,pid,tool,args,permissions,deadline,cancel,*,tid):
         elif tool=="compose_layout":
             root=game.managed(api,pid);target=game.path(api,root,args["output"])
             if target.suffix.lower()!=".svg" or not source.is_file() or source.stat().st_size>MAX_BACKGROUND:raise ValueError("Choose an existing small PNG/JPEG and relative SVG output")
+            background=source.read_bytes()
+            if target.exists() and args.get("replace") is not True and api.one("select mode from tasks where id=?",(tid,))["mode"]=="workflow":
+                previous_digest(api,tid,target,root,True)
+                doc=ET.fromstring(target.read_bytes())
+                embedded=next((x.get("{"+XLINK+"}href","") for x in doc.iter("{"+NS+"}image")),"")
+                original=base64.b64decode(embedded.split(",",1)[1]) if embedded.startswith("data:image/") and "," in embedded else b""
+                if original==background:
+                    result.update(status="completed",exit_code=0,reused=True,output="Already composed and verified in this task: "+str(target.relative_to(root))+". Reuse it unless a revision is required.",duration=round(time.monotonic()-start,3))
+                    return result
+                # A repaired upstream background needs a new composition.
+                args={**args,"replace":True}
             old=previous_digest(api,tid,target,root,args.get("replace"))
-            raw,w,h,layers=create_svg(source.read_bytes(),args["layers"])
+            raw,w,h,layers=create_svg(background,args["layers"])
             if cancel() or (deadline is not None and time.monotonic()>=deadline):raise ValueError("Layout operation cancelled or timed out")
             target=game.path(api,root,args["output"]);target.parent.mkdir(parents=True,exist_ok=True)
             if old:
@@ -114,7 +125,7 @@ def execute(api,pid,tool,args,permissions,deadline,cancel,*,tid):
                 try:
                     with os.fdopen(fd,"wb") as stream:stream.write(raw)
                 except Exception:target.unlink(missing_ok=True);raise
-            result.update(status="completed",exit_code=0,files=[{"path":str(target.relative_to(root)),"format":"svg","width":w,"height":h,"size":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"adapter":"layout","text_layers":[x["text"] for x in layers]}],
+            result.update(status="completed",exit_code=0,files=[{"path":str(target.relative_to(root)),"format":"svg","width":w,"height":h,"size":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"adapter":"layout","source_sha256":hashlib.sha256(background).hexdigest(),"text_layers":[x["text"] for x in layers]}],
                 output=f"Saved editable SVG layout {target.relative_to(root)}; {len(layers)} actual text layers.")
         else:raise ValueError("Unknown layout operation")
     except (OSError,ValueError,TypeError,KeyError,OverflowError) as e:

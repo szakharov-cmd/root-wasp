@@ -72,6 +72,12 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None
         if not model_catalog.supported_family(family):raise ValueError("Unsupported graphic model architecture")
         target=game.path(api,root,args["output"])
         if target.suffix.lower()!=".png":raise ValueError("Choose a relative PNG output path")
+        # Idempotent workflow retries may ask for a file already generated in
+        # this task. Return the existing evidence, not a new export record.
+        if target.exists() and args.get("replace") is not True and api.one("select mode from tasks where id=?",(tid,))["mode"]=="workflow":
+            replacement_digest(api,tid,root,target,{**args,"replace":True})
+            result.update(status="completed",exit_code=0,reused=True,output="Already generated and verified in this task: "+str(target.relative_to(root))+". Reuse it; set replace=true only for an actual revision.")
+            return result
         old_digest=replacement_digest(api,tid,root,target,args)
         if args.get("reference") and args.get("reference_index"):raise ValueError("Choose only one reference source")
         reference=None

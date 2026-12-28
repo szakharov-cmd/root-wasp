@@ -1,6 +1,7 @@
 """Persistent, bounded sequential project workflows. No new OS permissions."""
 import json
 import hashlib
+import pathlib
 import re
 import time
 import project_env
@@ -252,11 +253,82 @@ def plan_validate(text,allowed):
         seen.add(sid)
     return result
 
+def path_basename(path):return pathlib.PurePosixPath(path).name
+
+def rewrite_paths(value,aliases):
+    # Replace full path tokens, not arbitrary substrings or filenames within paths.
+    if not aliases:return value
+    pattern=r"(?<![\w/.-])(?:"+ "|".join(re.escape(x) for x in sorted(aliases,key=len,reverse=True))+r")(?![\w/.-])"
+    return re.sub(pattern,lambda m:aliases[m.group()],value)
+
+def apply_output_aliases(state,aliases):
+    if not aliases:return
+    existing=state.setdefault("path_aliases",{})
+    for k,v in list(existing.items()):existing[k]=aliases.get(v,v)
+    existing.update(aliases)
+    for step in state["steps"]:
+        step["outputs"]=list(dict.fromkeys(aliases.get(p,p) for p in step.get("outputs",[])))
+        for key in ("task","criteria"):step[key]=rewrite_paths(step[key],aliases)
+    state["expected_outputs"]=list(dict.fromkeys(aliases.get(p,p) for p in state.get("expected_outputs",[])))
+
+def normalize_plan_paths(state):
+    # Planner often uses the same filename once bare and once in deliverables/.
+    # Only collapse an unambiguous bare alias; distinct nested paths remain distinct.
+    paths=set(state.get("expected_outputs",[]))
+    for step in state["steps"]:paths.update(step.get("outputs",[]))
+    aliases={}
+    for path in sorted(paths):
+        if "/" in path:continue
+        matched=[p for p in paths if "/" in p and path_basename(p)==path]
+        if len(matched)==1:aliases[path]=matched[0]
+    apply_output_aliases(state,aliases)
+
+def design_paths(api,task,state):
+    """Allocate collision-free output names; never delete or overwrite a foreign file."""
+    if not state["steps"]:return
+    try:root=api.project_repo(task["project_id"])
+    except (OSError,ValueError):return
+    actual={f["name"]:f for f in deliverables.collect(api,task["project_id"],task["id"]) if f["verified"]}
+    owners={}
+    for step in state["steps"]:
+        for p in step.get("outputs",[]):owners.setdefault(p,set()).add(step["agent_id"])
+    paths=set(owners)
+    paths.update(state.get("expected_outputs",[]))
+    aliases={}
+    for path in sorted(paths):
+        if path in actual and (path not in owners or actual[path].get("agent_id") in owners[path]):continue
+        try:target=api.game.path(api,root,path)
+        except (OSError,ValueError):continue
+        if not target.exists():continue
+        # A previous task or user-authored file owns this path. Leave it intact.
+        parent=pathlib.PurePosixPath("deliverables",f"task-{task['id']}")
+        base=pathlib.PurePosixPath(path);candidate=str(parent/base.name)
+        n=1
+        while candidate in paths or candidate in aliases.values() or api.game.path(api,root,candidate).exists():
+            n+=1;candidate=str(parent/(base.stem+f"-{n}"+base.suffix))
+        aliases[path]=candidate
+        api.log(task["id"],f"Existing file preserved: {path}; task output allocated: {candidate}","output_check")
+    apply_output_aliases(state,aliases)
+
+def stage_baseline(step,current):
+    # All attempts of this one step, not earlier steps/tasks, own the partial
+    # files. Persisted artifact IDs make resumes safe even with the same agent.
+    return step.get("attempts",[current])[0].get("artifact_after",current.get("artifact_after",0))
+
+def stage_items(api,task,step,current):
+    items=deliverables.stage_outputs(api,task,step["agent_id"],stage_baseline(step,current))
+    outputs=set(step.get("outputs",[]))
+    if outputs:
+        items=[f for f in items if f["name"] in outputs or step.get("requires_layout") and f.get("adapter")=="layout"]
+    return items
+
+
 def step_contracts(state,env):
     """Fill explicit contracts and migrate old plans without asking the model again."""
     steps=state["steps"]
     if not steps:return
     agents=state["agents"]
+    normalize_plan_paths(state)
     def permissions(step):
         return set(project_env.allowed(env,json.loads(agents[str(step["agent_id"])]["tools"])))
     for step in steps:
@@ -283,19 +355,100 @@ def step_contracts(state,env):
     for path in state.get("expected_outputs",[]):
         if path in assigned:continue
         raster=path.lower().endswith(deliverables.RASTER_EXTENSIONS)
-        candidates=[x for x in steps if x["output_kind"]=="image"] if raster else [
-            x for x in steps if x["output_kind"]=="files"]
+        layout_candidates=[x for x in steps if x.get("requires_layout") and "inkscape" in permissions(x)]
+        background=bool(re.search(r"(^|[_ .-])(bg|background|фон)([_ .-]|$)",path_basename(path).lower()))
+        candidates=layout_candidates if raster and not background and env["profile"]=="design" and layout_candidates else (
+            [x for x in steps if x["output_kind"]=="image"] if raster else [x for x in steps if x["output_kind"]=="files"])
         if not candidates:candidates=[x for x in steps if x["output_kind"]!="text" and "write" in permissions(x)]
         if not candidates:candidates=[steps[-1]]
         target=candidates[-1];target["outputs"].append(path)
-        if target["output_kind"] in ("text","auto"):target["output_kind"]="image" if raster else "files"
+        if target["output_kind"] in ("text","auto") or raster and target.get("requires_layout"):target["output_kind"]="image" if raster else "files"
         assigned.add(path)
+    # Repair old hybrid plans that made the artist generate the final ad PNG in
+    # addition to a separately named background. Typography is composed later.
+    if env["profile"]=="design":
+        final=set(state.get("expected_outputs",[]))
+        for layout in [x for x in steps if x.get("requires_layout") and "inkscape" in permissions(x)]:
+            for art in [x for x in steps if x["id"] in layout["depends_on"] and "image_generation" in permissions(x)]:
+                rasters=[p for p in art["outputs"] if p.lower().endswith(deliverables.RASTER_EXTENSIONS)]
+                background=[p for p in rasters if re.search(r"(^|[_ .-])(bg|background|фон)([_ .-]|$)",path_basename(p).lower())]
+                if not background:continue
+                for path in rasters:
+                    if path in final and path not in background:
+                        art["outputs"].remove(path)
+                        if path not in layout["outputs"]:layout["outputs"].append(path)
+                        layout["output_kind"]="image"
+                        art["task"]+="\nFinal export "+path+" belongs to the downstream layout stage; produce only the background."
+                        layout["task"]+="\nExport final composition to "+path+" after creating the editable SVG."
+
+
+def tool_arguments(api,agent,tid,name,args):
+    """Enforce the already approved design stage's canonical output paths."""
+    if name not in ("generate_image","compose_layout","inkscape_export") or not isinstance(args,dict):return args
+    task=api.one("select * from tasks where id=?",(tid,))
+    if task["mode"]!="workflow":return args
+    state,_=get_run(api,tid)
+    if state.get("environment",{}).get("profile")!="design":return args
+    step=next((x for x in state["steps"] if x["status"]=="working" and x["agent_id"]==agent["id"]),None)
+    if not step:return args
+    args=dict(args);requested=args.get("output")
+    if not isinstance(requested,str):return args
+    # Invalid path input remains rejected by the normal path validator. Never
+    # turn an attempted path traversal into an allowed output.
+    requested=deliverables.expectations([requested])[0]
+    aliases=state.get("path_aliases",{})
+    canonical=aliases.get(requested,requested)
+    suffix=".png" if name=="generate_image" else ".svg" if name=="compose_layout" else "."+str(args.get("format",""))
+    expected=[p for p in step.get("outputs",[]) if p.lower().endswith(suffix)]
+    if expected and canonical not in expected:
+        same=[p for p in expected if path_basename(p)==path_basename(canonical)]
+        if len(same)==1:canonical=same[0]
+        elif len(expected)==1:canonical=expected[0]
+        else:raise ValueError("Choose exactly one planned output path: "+", ".join(expected))
+    if not expected and step.get("outputs") and name=="generate_image":
+        raise ValueError("This stage has no planned PNG output; use the assigned layout/export tool instead")
+    if not expected:
+        root=api.project_repo(task["project_id"])
+        target=api.game.path(api,root,canonical)
+        existing={f["name"] for f in stage_items(api,task,step,step["attempts"][-1])}
+        if target.exists() and canonical not in existing:
+            base=pathlib.PurePosixPath(canonical)
+            parent=pathlib.PurePosixPath("deliverables",f"task-{tid}")
+            canonical=str(parent/base.name)
+            n=1
+            while api.game.path(api,root,canonical).exists() and canonical not in existing:
+                n+=1;canonical=str(parent/(base.stem+f"-{n}"+base.suffix))
+    if canonical!=requested:
+        api.log(tid,f"Canonical output path: {requested} → {canonical}","output_check",agent["id"])
+    args["output"]=canonical
+    files=deliverables.collect(api,task["project_id"],tid);actual={f["name"] for f in files if f["verified"]}
+    for key in ("source","reference"):
+        if isinstance(args.get(key),str):
+            path=args[key];candidate=aliases.get(path,path)
+            if candidate in actual:args[key]=candidate
+            elif path not in actual:
+                matches=[p for p in actual if path_basename(p)==path_basename(path)]
+                if len(matches)==1 and "/" not in path:args[key]=matches[0]
+    previous=step["attempts"][-2]["review"] if len(step["attempts"])>1 else None
+    own=any(f["name"]==canonical and f["agent_id"]==agent["id"] and f["verified"] and f.get("record_id",0)>stage_baseline(step,step["attempts"][-1]) for f in files if f.get("agent_id") is not None)
+    if own and (step.get("revision_after") is not None or previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action")):
+        args["replace"]=True
+    return args
+
 
 def stage_check(api,task,step,current):
     kind=step.get("output_kind","auto")
     if kind not in ("files","image"):return [],[],[]
-    items=deliverables.stage_outputs(api,task,step["agent_id"],current.get("artifact_after",0))
+    items=stage_items(api,task,step,current)
     missing=deliverables.stage_missing(items,step["outputs"],kind)
+    attempts=step.get("attempts",[])
+    previous=attempts[-2].get("review") if len(attempts)>1 and current is attempts[-1] else None
+    revision_after=step.get("revision_after")
+    if revision_after is None and previous and previous.get("verdict")=="FAIL" and previous.get("code") not in ("missing_outputs","dependency_changed","user_action"):
+        revision_after=current.get("artifact_after",0)
+        step["revision_after"]=revision_after
+    if revision_after is not None and not any(f.get("record_id",0)>revision_after for f in items):
+        missing.append("a real revised output after QA feedback")
     if step.get("requires_layout") and not any(f.get("adapter")=="layout" and f.get("text_layers") for f in items):
         missing.append("editable SVG with actual text layers produced by compose_layout")
     # Only actual readable pixels from this step. No user references or old
@@ -322,6 +475,9 @@ def reopen_missing_stages(api,task,state):
         if step["status"]=="pass" and "verified_outputs" not in current:
             items,lost,_=stage_check(api,task,step,current)
             if not lost:current["verified_outputs"]=[f["name"] for f in items]
+        elif step["status"]=="pass" and step.get("outputs") and state.get("environment",{}).get("profile")=="design":
+            actual={f["name"] for f in deliverables.collect(api,task["project_id"],task["id"]) if f["verified"]}
+            lost=[path for path in step["outputs"] if path not in actual]
         upstream=any(dep in invalid for dep in step["depends_on"])
         if lost or upstream:
             invalid.add(step["id"])
@@ -459,6 +615,8 @@ def run(api,tid):
                     "\nUse requires_files=true if the user needs actual project or standalone deliverable files, not just advice. Outputs are exact relative paths or standalone artifact names expected at completion; choose realistic names, and use [] if unspecified or no files requested. For each step set output_kind to text (concept/brief only, no files), files (actual saved files), or image (actual raster output from a tool), and outputs to exact paths produced by THIS step. Assign all final paths to the actual producing steps. Assign file-producing steps to agents with appropriate permissions. Image Artist must call generate_image and produce a real PNG, not merely a prompt or description. Vector Designer must create actual editable files. Never ask QA to inspect files on concept-only steps. Dependencies may only reference preceding step IDs. The platform handles QA separately. Use the user's language. Title summarizes the goal in 3–8 words, not the beginning of the prompt.")
             if env["profile"]=="design" and any("layout" in json.loads(a["tools"]) for a in allowed.values()):
                 prompt+="\nDESIGN TYPOGRAPHY WORKFLOW: for any poster, cover, banner or illustration requiring exact text, assign Image Artist a text-free background PNG with space for type; assign Layout Designer a dependent files step producing an editable SVG using compose_layout on that actual background. All required text must be Unicode text layers, not synthetic letters in generated art. Export PNG/PDF if requested, while keeping SVG as an editable output. Review background solely on art and available text space; review typography in downstream layout. Use Vector Designer for purely vector work. For text-free illustrations omit layout."
+            if env["profile"]=="design":
+                prompt+=f"\nUse unique new design output paths under deliverables/task-{tid}/ unless the user explicitly requires a different path. Reuse the exact same relative path in outputs, stage instructions and dependency references. Only the background stage generates its PNG; final artwork with text is exported by the layout stage."
             prompt+=workspace.context_prompt(task)
             if task["output_mode"]=="files":prompt+="\nUser explicitly requires actual output files."
             if cfg.get("require_godot"): prompt+="\nThis is a Godot 4 game repository. Every step must be a small runnable code change with testable criteria; select executors with file-write permission. Fold design into implementation steps. The independent QA runs engine tests."
@@ -473,6 +631,7 @@ def run(api,tid):
                     if not isinstance(required,bool):raise ValueError("requires_files must be boolean")
                     state["steps"]=steps;state["expected_outputs"]=expected;state["requires_files"]=required or bool(expected)
                     step_contracts(state,env)
+                    if env["profile"]=="design":design_paths(api,task,state)
                     if state["requires_files"] or task["output_mode"]=="files":
                         if all(x["output_kind"]=="text" for x in steps):raise ValueError("File request needs a production step, not only text concepts")
                     for x in steps:
@@ -495,7 +654,9 @@ def run(api,tid):
                 save("waiting_approval"); return
         if cfg["approval"] and not state["approved"]:
             save("waiting_approval"); return
-        step_contracts(state,env);reopen_missing_stages(api,task,state);save()
+        step_contracts(state,env)
+        if env["profile"]=="design":design_paths(api,task,state)
+        reopen_missing_stages(api,task,state);save()
         reviewer=agents[str(cfg["reviewer_id"])]
         for step in state["steps"]:
             if step["status"]=="pass": continue
@@ -506,10 +667,19 @@ def run(api,tid):
             while step["status"]!="pass":
                 boundary()
                 attempts=step["attempts"]
+                if attempts and attempts[-1].get("work") and (attempts[-1].get("review") or {}).get("code")=="missing_outputs" and not step.get("continuation_note") and step["output_kind"] in ("files","image"):
+                    previous_attempt=attempts[-1]
+                    _,still_missing,_=stage_check(api,task,step,previous_attempt)
+                    if step is state["steps"][-1]:still_missing+=deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))
+                    if not still_missing:
+                        previous_attempt.setdefault("review_history",[]).append(previous_attempt["review"])
+                        previous_attempt["review"]=None;step["status"]="reviewing"
+                        api.log(tid,f"Workflow {step['id']}: verified existing partial outputs; review without repeating execution","output_check",step["agent_id"])
+                        save()
                 if not attempts or attempts[-1].get("review"):
                     if len(attempts)>=cfg["max_rounds"]:
                         state["phase"]="needs_review"; state["attention"]="round_limit"; save("needs_review",report()); return
-                    attempts.append({"work":"","review":None,"artifact_after":api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"]})
+                    attempts.append({"work":"","review":None,"artifact_after":api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"],"execution_after":api.one("select coalesce(max(id),0) as last from execution_runs where task_id=?",(tid,))["last"]})
                 current=attempts[-1]
                 layout_later=env["profile"]=="design" and step["output_kind"]=="image" and any(
                     step["id"] in x["depends_on"] and "layout" in json.loads(agents[str(x["agent_id"])]["tools"]) for x in state["steps"])
@@ -529,7 +699,16 @@ def run(api,tid):
                         if len(prior)>prior_limit: prior_text+="\n[Previous result is longer than context allowance; the rest is not shown.]"
                         prompt+=f"\nRevise previous result:\n{prior_text}\nQA feedback:\n{fixes[:4000]}"
                     prompt+=workspace.context_prompt(task)[:max(1000,min(6000,agents[str(step["agent_id"])]["context"]//2))]
-                    if step["outputs"]:prompt+="\nRequired paths produced by THIS step: "+", ".join(step["outputs"])
+                    if step["outputs"]:prompt+="\nCanonical required paths produced by THIS step (use exactly these paths): "+", ".join(step["outputs"])
+                    if state.get("path_aliases"):prompt+="\nAuthoritative renamed paths: "+json.dumps(state["path_aliases"],ensure_ascii=False)[:3000]
+                    if step["output_kind"] in ("files","image"):
+                        existing=stage_items(api,task,step,current)
+                        names={f["name"] for f in existing}
+                        pending=[p for p in step["outputs"] if p not in names]
+                        if names:prompt+="\nVerified files already created by this stage (preserve unless actual QA requests a revision): "+", ".join(sorted(names))
+                        if pending:prompt+="\nStill missing: "+", ".join(pending)+". Create only missing outputs. Do not generate existing files again."
+                        if step.get("revision_after") is not None or len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed","user_action"):prompt+="\nActual QA requested revision: use replace=true for your own recorded file when changing it. Keep unaffected files."
+
                     if step["output_kind"] in ("files","image"):prompt+="\nActual file creation is required at THIS step. Use the available file creation/export tools, wait for their success, then report concrete saved paths. A textual promise is not an output."
                     if step["output_kind"]=="image":prompt+="\nProduce a real PNG/JPEG image through the available image/export tool. If generate_image is available, use it for the artwork; do not just describe a prompt or invent a file path."
                     elif step["output_kind"]=="text":prompt+="\nThis is a concept/text-only stage: do not claim that images or files have been produced; downstream stages create them."
@@ -537,8 +716,11 @@ def run(api,tid):
                     if layout_later:prompt+="\nThis is the background artwork stage. Generate NO final text or pseudo-lettering. Leave space for the exact text to be added by Layout Designer next."
                     if step.get("continuation_note"): prompt+="\nUser clarification: "+step["continuation_note"]
                     prompt+="\nReturn a complete, concise actual deliverable, not repeated explanations. Address only this step and note limitations. Do not delegate; the platform manages the workflow."
-                    sender=cfg["reviewer_id"] if len(attempts)>1 and attempts[-2]["review"].get("code") not in ("missing_outputs","dependency_changed") else cfg["leader_id"]
-                    api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
+                    if len(attempts)>1 and attempts[-2]["review"].get("code") in ("missing_outputs","dependency_changed"):
+                        api.log(tid,f"Workflow {step['id']}: retry incomplete files (attempt {len(attempts)})","output_retry",step["agent_id"])
+                    else:
+                        sender=cfg["reviewer_id"] if len(attempts)>1 else cfg["leader_id"]
+                        api.log(tid,f"Workflow {step['id']}: executor round {len(attempts)}","handoff",source=sender,target=step["agent_id"])
                     if cfg.get("require_godot"):prompt+="\nImplement the actual Godot project files using write_file. Inspect existing files first; keep the project runnable. Use godot_check after changes. Return a concise list of changed paths and limitations."
                     current["work"]=text_agent(agents[str(step["agent_id"])],prompt,("read","list","write","research",*registry.permissions()))
                     step["status"]="reviewing"; save()
@@ -546,20 +728,27 @@ def run(api,tid):
                 boundary()
                 items,absent,visuals=stage_check(api,task,step,current)
                 if step is state["steps"][-1]:
+                    if env["profile"]=="design" and reopen_missing_stages(api,task,state):
+                        state["attention"]="missing_outputs";state["phase"]="needs_review";save("needs_review",report());return
                     absent=list(dict.fromkeys(absent+deliverables.missing(api,task,state.get("expected_outputs",[]),state.get("requires_files",False))))
                 if absent:
                     feedback=deliverables.feedback(absent)
                     if step["output_kind"]=="image":feedback+=" Use generate_image or an appropriate image export tool; do not return a prompt or a description instead."
                     if step.get("requires_layout"):feedback+=" Use compose_layout on the actual background image and preserve the exact requested Unicode text."
-                    errors=[r for r in api.executions(tid,step["agent_id"]) if r["status"]=="error"]
-                    if errors:feedback+=" Latest recorded tool error: "+errors[-1]["output"][-1000:]
+                    errors=[r for r in api.executions(tid,step["agent_id"],current.get("execution_after",0)) if r["status"]=="error"]
+                    if errors:feedback+=" Latest tool error in this attempt: "+errors[-1]["output"][-1000:]
+                    current["verified_outputs"]=[f["name"] for f in items]
+                    current["missing_outputs"]=absent
                     current["review"]={"verdict":"FAIL","code":"missing_outputs","feedback":feedback}
                     step["status"]="fail"
                     api.log(tid,f"Workflow {step['id']}: output validation blocked QA; "+feedback[:1000],"output_check",step["agent_id"])
                     save()
                     # A blocked visual/design stage gets bounded repair attempts
                     # from the producer, not a pointless call to QA.
-                    if env["profile"]=="design" and len(attempts)<cfg["max_rounds"] and budget[0]>0:continue
+                    repeat=len(attempts)>1 and set(attempts[-2].get("missing_outputs",[]))==set(absent) and set(attempts[-2].get("verified_outputs",[]))==set(current["verified_outputs"])
+                    if env["profile"]=="design" and not repeat and len(attempts)<cfg["max_rounds"] and budget[0]>0:continue
+                    if repeat:
+                        current["review"]["feedback"]+=" No progress on the same missing files; automatic retry stopped. Verified files were retained."
                     state["attention"]="missing_outputs";state["phase"]="needs_review"
                     save("needs_review",report());return
                 current["verified_outputs"]=[f["name"] for f in items]
@@ -707,6 +896,9 @@ def run(api,tid):
                             else:
                                 current["review"]=review_json(qa_base+"\nAll parts were reviewed independently. Evidence from each part:\n"+evidence+"\nCheck cross-part consistency and coverage of every acceptance criterion. Return JSON PASS/FAIL and specific feedback. PASS only if the combined evidence supports all criteria; otherwise FAIL. Do not claim execution.")
                 step["status"]="pass" if current["review"]["verdict"]=="PASS" else "fail"
+                if step["status"]=="pass":step.pop("revision_after",None)
+                elif step["output_kind"] in ("files","image") and current["review"].get("code") not in ("user_action","review_evidence_limit","execution_infrastructure"):
+                    step["revision_after"]=api.one("select coalesce(max(id),0) as last from artifacts where task_id=?",(tid,))["last"]
                 api.log(tid,f"Workflow {step['id']}: {step['status'].upper()}")
                 save()
                 if current["review"].get("code")=="user_action":

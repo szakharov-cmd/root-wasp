@@ -665,3 +665,24 @@ about 20.5 GB on disk and saves roughly 12.3 GB of download compared with the
 official full checkpoint. It is not downloaded automatically; inspect it
 separately. Other unknown formats remain conservatively estimated; no remote
 code, authentication or cloud inference is used.
+
+
+### Design retries and output paths
+
+Design plans use canonical output paths and a task-specific deliverables
+directory for new files. When a planned path is already occupied by a
+different task or user file, the plan allocates a unique path without
+deleting the original. Unambiguous bare filename aliases are reconciled,
+and the actual final export is assigned to the dependent layout stage
+rather than the background artist. The image/layout/export tools receive
+the canonical assigned path for that stage, so a model cannot accidentally
+save a uniquely planned image under a stray filename.
+
+Verified partial artifacts are retained throughout the same stage, even
+if the executor must produce the remaining outputs in another attempt.
+A repeated image/layout/export call may reuse an unchanged own-task file
+without performing inference or manufacturing a new artifact record.
+Real QA revisions still require a new verified artifact; replacement is
+limited to unchanged same-task tool outputs. Repeated identical missing
+files or blocked tool responses stop early. The timeline distinguishes
+platform retries from actual agent handoffs.

@@ -85,6 +85,13 @@ class DirectImageTests(unittest.TestCase):
             self.assertEqual((self.root/"deliverables/art.png").read_bytes(),raw)
             self.assertEqual(len(image.visual_outputs(server,self.pid,tid)),1)
             self.assertEqual(run(args)["status"],"error")
+            server.execute("update tasks set mode='workflow' where id=?",(tid,))
+            count=gen.call_count
+            reused=image.execute(server,self.pid,"generate_image",args,["write","image_generation"],None,lambda:False,tid=tid,image_model=model_catalog.BASE_ID)
+            self.assertEqual(reused["status"],"completed",reused)
+            self.assertTrue(reused["reused"]);self.assertNotIn("files",reused)
+            self.assertEqual(gen.call_count,count)
+            server.execute("update tasks set mode='direct' where id=?",(tid,))
             self.assertEqual(run({**args,"replace":True})["status"],"completed")
             (self.root/"deliverables/art.png").write_bytes(b"modified")
             self.assertEqual(run({**args,"replace":True})["status"],"error")
