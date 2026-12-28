@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,31 @@ CANCELS={}
 ACTIVE_INSTALLS={}
 OWNERS={}
 GIB=1024**3
+CUDA_INDEX="https://download.pytorch.org/whl/cu128"
+CUDA_PACKAGES=("torch==2.8.0+cu128","torchvision==0.23.0+cu128")
+IMAGE_SUPPORT=("safetensors==0.6.2","Pillow==11.3.0","numpy==1.26.4")
+BASE_PACKAGES=("diffusers==0.35.1","transformers==4.55.4","accelerate==1.10.1","huggingface-hub==0.34.4",*IMAGE_SUPPORT)
+MODERN_PACKAGES=("diffusers==0.39.0","transformers==4.57.6","huggingface-hub==0.36.0","accelerate==1.12.0",*IMAGE_SUPPORT)
+# Check native TorchVision ops before attempting the lazy CLIP import. A
+# missing operator is usually hidden by the outer Transformers exception.
+CUDA_PAIR_PROBE="""import torch, torchvision
+print("torch",torch.__version__,"torchvision",torchvision.__version__,"CUDA",torch.version.cuda,flush=True)
+assert torch.__version__=="2.8.0+cu128", "Expected PyTorch 2.8.0+cu128"
+assert torchvision.__version__=="0.23.0+cu128", "Expected TorchVision 0.23.0+cu128"
+assert torch.version.cuda=="12.8", "Expected CUDA 12.8 wheel"
+assert torchvision.extension._has_ops(), "TorchVision native operators failed to load"
+torchvision.ops.nms(torch.tensor([[0.,0.,1.,1.]]), torch.tensor([1.]),0.5)
+"""
+IMAGE_IMPORT_PROBE="""from transformers import CLIPImageProcessor
+from diffusers import StableDiffusionXLPipeline
+"""
+MODERN_IMPORT_PROBE=IMAGE_IMPORT_PROBE+"""from diffusers import ZImagePipeline,Krea2Pipeline,Flux2KleinPipeline
+"""
+GPU_PROBE="""import torch
+assert torch.cuda.is_available(), "CUDA unavailable; check the NVIDIA driver and GPU"
+print(torch.cuda.get_device_name(0),flush=True)
+print(torch.ones(1,device="cuda"),flush=True)
+"""
 
 def paths(api):
     state=api.ROOT/".rootwasp"
@@ -65,13 +91,29 @@ def status(api):
             "vram":vram,"compatibility":"likely" if ok and vram>=12*GIB else "limited" if ok else "unsupported",
             "model_installed":(models/MODEL).is_file() and (models/MODEL).stat().st_size>6*GIB,
             "model_name":MODEL,"job":job(api),"runtime_path":str(root),"models_path":str(models),
-            "disk_free":shutil.disk_usage(api.DATA).free,"log":tail(root/"install.log"),"generation_log":tail(root/"generation.log")}
+            "disk_free":shutil.disk_usage(api.DATA).free,"log":tail(root/"install.log",8192),"generation_log":tail(root/"generation.log")}
 
-def tail(path):
+def tail(path,limit=2500):
     try:
         with path.open("rb") as f:
-            f.seek(max(0,path.stat().st_size-2500));return f.read().decode("utf-8","replace")
+            f.seek(max(0,path.stat().st_size-limit));return f.read().decode("utf-8","replace")
     except OSError:return ""
+
+def failure_summary(path,offset):
+    """Keep the original exception, rather than only Diffusers' lazy wrapper."""
+    try:
+        with path.open("rb") as f:
+            f.seek(max(offset,path.stat().st_size-65536))
+            output=f.read(65536).decode("utf-8","replace")
+    except OSError:return "See image-runtime/install.log"
+    errors=[line.strip() for line in output.splitlines() if re.match(
+        r"^(?:[\w.]+(?:Error|Exception)|Error|error):",line.strip())]
+    if errors:
+        # The first traceback exception is commonly the root cause. The last
+        # exception is often a generic wrapper around it.
+        first=errors[0][:430];last=errors[-1][:330]
+        return first if first==last else first+" | "+last
+    return output.strip()[-770:] or "See image-runtime/install.log"
 
 def env(root):
     # Prevent uv/pip and Python settings from redirecting writes into the system.
@@ -101,7 +143,7 @@ def terminate(p):
 def run(api,args,root,stage,timeout=3600,online=False):
     check(api);update(api,"running",stage)
     with (root/"install.log").open("ab") as log:
-        log.write(("\n--- "+stage+" ---\n").encode());log.flush()
+        log.write(("\n--- "+stage+" ---\n").encode());log.flush();offset=log.tell()
         p=subprocess.Popen([str(x) for x in args],cwd=root,env={**env(root),**({"HF_HUB_OFFLINE":"0"} if online else {})},stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         with LOCK:ACTIVE_INSTALLS[key(api)]=p
         try:
@@ -110,7 +152,7 @@ def run(api,args,root,stage,timeout=3600,online=False):
                 check(api)
                 if time.monotonic()>until:raise ValueError(stage+" timed out")
                 time.sleep(.4)
-            if p.returncode:raise ValueError(stage+" failed: "+tail(root/"install.log")[-900:])
+            if p.returncode:raise ValueError(stage+" failed: "+failure_summary(root/"install.log",offset))
         finally:
             terminate(p)
             with LOCK:ACTIVE_INSTALLS.pop(key(api),None)
@@ -135,6 +177,35 @@ def download(api,url,dest,limit,stage,sha=None):
     if sha and digest.hexdigest()!=sha:raise ValueError("Download checksum mismatch")
     return digest.hexdigest()
 
+def install_cuda_pair(api,root,repair=False):
+    py=root/"venv/bin/python"
+    args=[root/"uv","pip","install","--python",py,"--index-url",CUDA_INDEX]
+    if repair:args+=["--reinstall-package","torch","--reinstall-package","torchvision"]
+    run(api,args+list(CUDA_PACKAGES),root,"Repairing matched CUDA PyTorch / TorchVision" if repair else "Installing NVIDIA PyTorch / CUDA 12.8")
+
+def check_cuda_pair(api,root):
+    run(api,[root/"venv/bin/python","-c",CUDA_PAIR_PROBE],root,"Checking PyTorch / TorchVision native operators",120)
+
+def ensure_cuda_pair(api,root):
+    try:check_cuda_pair(api,root)
+    except ValueError:
+        check(api)  # cancellation must never trigger a package reinstall
+        install_cuda_pair(api,root,repair=True)
+        check_cuda_pair(api,root)
+
+def install_image_libraries(api,root,packages,stage,repair=False):
+    # uv normally keeps installed compatible dependencies. Explicit local CUDA
+    # wheel constraints also prevent a resolver from replacing Torch with a
+    # different PyPI CPU/CUDA wheel while updating Diffusers/Transformers.
+    constraint=root/"cuda-constraints.txt"
+    if constraint.is_symlink():raise ValueError("Unsafe CUDA constraints path")
+    constraint.write_text("\n".join(CUDA_PACKAGES)+"\n",encoding="utf-8")
+    args=[root/"uv","pip","install","--python",root/"venv/bin/python","--constraint",constraint]
+    if repair:
+        for name in ("diffusers","transformers","Pillow","numpy","safetensors","tokenizers"):
+            args+=["--reinstall-package",name]
+    run(api,args+list(packages),root,stage)
+
 def install_runtime(api):
     root,models=paths(api)
     if installed(root):return
@@ -157,11 +228,13 @@ def install_runtime(api):
     run(api,[uv,"python","install","3.12"],root,"Installing private Python 3.12",900)
     run(api,[uv,"venv","--python","3.12",root/"venv"],root,"Creating isolated environment",180)
     py=root/"venv/bin/python"
-    run(api,[uv,"pip","install","--python",py,"--index","https://download.pytorch.org/whl/cu128","torch==2.8.0","torchvision==0.23.0"],root,"Installing NVIDIA PyTorch / CUDA 12.8")
-    run(api,[uv,"pip","install","--python",py,"diffusers==0.35.1","transformers==4.55.4","accelerate==1.10.1","safetensors==0.6.2","huggingface-hub==0.34.4","Pillow==11.3.0","numpy==1.26.4"],root,"Installing image inference libraries")
+    install_cuda_pair(api,root)
+    install_image_libraries(api,root,BASE_PACKAGES,"Installing image inference libraries")
+    check_cuda_pair(api,root)
+    run(api,[py,"-c",IMAGE_IMPORT_PROBE],root,"Checking base image processor support",120)
     # Only small trusted pipeline configs/tokenizers, not another copy of model weights.
     run(api,[py,api.ROOT/"image_worker.py","prepare",root/"configs"],root,"Downloading pipeline configuration files",600,online=True)
-    run(api,[py,"-c","import torch,diffusers,transformers; assert torch.cuda.is_available(), 'CUDA unavailable'; print(torch.cuda.get_device_name(0)); print(torch.ones(1,device='cuda'))"],root,"Checking GPU and CUDA",180)
+    run(api,[py,"-c",GPU_PROBE],root,"Checking GPU and CUDA",180)
     (root/"ready.json").write_text(json.dumps({"version":VERSION}))
     shutil.rmtree(root/"cache/uv",ignore_errors=True)
 
@@ -172,12 +245,40 @@ def modern_installed(root):
 
 def ensure_modern(api):
     root,_=paths(api)
-    if modern_installed(root):return
     if not installed(root):raise ValueError("Install the base image runtime first")
-    py=root/"venv/bin/python"
-    run(api,[root/"uv","pip","install","--python",py,"--upgrade","diffusers==0.39.0","transformers==4.57.6","huggingface-hub==0.36.0","accelerate==1.12.0"],root,"Updating direct image pipeline libraries")
-    run(api,[py,"-c","from diffusers import StableDiffusionXLPipeline,ZImagePipeline,Krea2Pipeline,Flux2KleinPipeline; import torch; assert torch.cuda.is_available()"],root,"Checking modern pipeline support",120)
-    (root/"modern.json").write_text(json.dumps({"version":MODERN_VERSION}))
+    py=root/"venv/bin/python";marker=root/"modern.json"
+    if marker.is_symlink():raise ValueError("Unsafe modern runtime marker")
+    was_ready=modern_installed(root)
+    try:ensure_cuda_pair(api,root)
+    except ValueError:
+        check(api)
+        marker.unlink(missing_ok=True)
+        raise
+    def imports():
+        run(api,[py,"-c",MODERN_IMPORT_PROBE],root,"Checking modern pipeline support",120)
+    if was_ready:
+        try:imports()
+        except ValueError:
+            check(api)
+            marker.unlink(missing_ok=True)
+        else:
+            run(api,[py,"-c",GPU_PROBE],root,"Checking GPU and CUDA",180)
+            return
+    # Update deliberately without --upgrade: only specific pins need to change.
+    marker.unlink(missing_ok=True)
+    install_image_libraries(api,root,MODERN_PACKAGES,"Updating direct image pipeline libraries")
+    ensure_cuda_pair(api,root)
+    try:imports()
+    except ValueError:
+        check(api)
+        # Native ops are healthy; repair possibly damaged image dependencies
+        # once, in the same private venv. Keep downloaded model weights intact.
+        install_image_libraries(api,root,MODERN_PACKAGES,"Repairing image processor libraries",repair=True)
+        ensure_cuda_pair(api,root)
+        imports()
+    run(api,[root/"uv","pip","check","--python",py],root,"Checking image library dependency consistency",120)
+    run(api,[py,"-c",GPU_PROBE],root,"Checking GPU and CUDA",180)
+    marker.write_text(json.dumps({"version":MODERN_VERSION}))
     shutil.rmtree(root/"cache/uv",ignore_errors=True)
 
 def download_model(api):

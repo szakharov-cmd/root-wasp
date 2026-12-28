@@ -730,3 +730,14 @@ CPU offload, four inference steps and optional native reference conditioning.
 Import from the model catalog; no automatic download, cloud inference,
 remote code or ComfyUI. Compatibility estimates are not measured memory
 usage. Quantized Qwen-Image support is not included in this change.
+
+### Repairing image runtime imports
+
+If a model installation fails while checking CLIPImageProcessor or other
+Diffusers imports, update RootWasp and retry the model installation from
+the model catalog. RootWasp verifies the CUDA 12.8 PyTorch/TorchVision pair,
+repairs incompatible wheels and retries image-library imports in its
+private environment. It does not remove existing model weights or project
+files. A wheel repair can require downloading several gigabytes again.
+If the retry still fails, inspect the original traceback in
+`.rootwasp/image-runtime/install.log` inside the RootWasp installation.
