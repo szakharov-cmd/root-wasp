@@ -140,7 +140,7 @@ def replacement_digest(api,tid,root,target,args):
                 raise ValueError("Existing output was modified or belongs to another operation")
     raise ValueError("Only a recorded image generated in this task may be replaced")
 
-def execute(api,pid,name,args,permissions,deadline,cancel,*,tid):
+def execute(api,pid,name,args,permissions,deadline,cancel,*,tid,image_model=None):
     start=time.monotonic();limit=min(start+MAX_SECONDS,deadline if deadline is not None else start+MAX_SECONDS)
     result={"status":"error","exit_code":None,"test_count":0,"output":"","duration":0}
     prompt_id=None;port=None;owns_run=False
@@ -149,7 +149,12 @@ def execute(api,pid,name,args,permissions,deadline,cancel,*,tid):
         if time.monotonic()>=limit:raise ValueError("ComfyUI generation timed out")
     try:
         root=game.managed(api,pid)
-        cfg=settings(api,pid);port=cfg.get("port",8188);checkpoint=cfg.get("checkpoint","")
+        cfg=settings(api,pid)
+        if image_model:
+            import model_catalog
+            record=model_catalog.resolve_image(api,image_model,require_runtime=True)
+            cfg={"mode":"managed","port":comfy_runtime.PORT,"checkpoint":record["filename"],"exclusive":True}
+        port=cfg.get("port",8188);checkpoint=cfg.get("checkpoint","")
         if cfg.get("mode")=="managed":
             port=comfy_runtime.PORT
             if comfy_runtime.busy(api):raise ValueError("Managed ComfyUI is installing; wait for completion")

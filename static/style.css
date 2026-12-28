@@ -239,3 +239,11 @@ dialog::backdrop{background:#20261d40;backdrop-filter:blur(2px)}
 .cleanup-item small{display:block;color:var(--muted,#6b7280);margin-top:4px;padding-left:4px;overflow-wrap:anywhere}
 .cleanup-item .check{margin:0;align-items:flex-start}
 .cleanup-item input:disabled+span{opacity:.65}
+
+.model-filters,.model-tags{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.model-filters{margin:12px 0}
+.model-tags{min-width:100px}
+.model-filters button{font-size:12px;padding:5px 10px}
+.tablewrap td{vertical-align:top;overflow-wrap:anywhere}
+progress{width:100%;accent-color:var(--accent)}
+details>summary{cursor:pointer;color:var(--muted);padding:10px 0}

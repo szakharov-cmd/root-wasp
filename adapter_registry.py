@@ -81,7 +81,7 @@ def instructions(config,permissions):
 def review_permissions(config):
     return {a.permission for a in REGISTRY.values() if a.capability in config["capabilities"] and any(t.review for t in a.tools)}
 
-def run(api,pid,tid,name,args,permissions,deadline,manual=False):
+def run(api,pid,tid,name,args,permissions,deadline,manual=False,image_model=None):
     import project_env
     if name not in TOOLS:raise ValueError("Unknown adapter tool")
     a,t=TOOLS[name]
@@ -95,4 +95,6 @@ def run(api,pid,tid,name,args,permissions,deadline,manual=False):
         raise ValueError("Invalid adapter tool arguments")
     api.check_stop(tid)
     cancel=lambda:bool(api.one("select stop_requested from tasks where id=?",(tid,))["stop_requested"])
-    return a.execute(api,pid,name,args,permissions,deadline,cancel,**({"tid":tid} if a.task_aware else {}))
+    kwargs={"tid":tid} if a.task_aware else {}
+    if a.id=="comfyui" and image_model:kwargs["image_model"]=image_model
+    return a.execute(api,pid,name,args,permissions,deadline,cancel,**kwargs)

@@ -42,6 +42,7 @@ def comfy_model_paths(api):
 def comfy_referenced(api,project):
     import comfy_runtime
     selected=project["selection"].get("comfyui",{})
+    if project.get("image_models"):return True
     if not selected:return False
     # Keep both the explicit managed instance and legacy local configurations
     # pointed at its port, even if a capability was temporarily disabled.
@@ -70,7 +71,8 @@ def snapshot(api,c):
         except (ValueError,TypeError,KeyError,OSError):
             selection={};caps=[];valid=False
         result.append({"id":p["id"],"name":p["name"],"trash":p["deleted"]==1,
-                       "selection":selection,"capabilities":caps,"valid":valid})
+                       "selection":selection,"capabilities":caps,"valid":valid,
+                       "image_models":[r[0] for r in c.execute("select distinct image_model from agents where project_id=? and image_model<>''",(p["id"],))]})
     return result
 
 
@@ -117,9 +119,21 @@ def logical_size(api,path):
     return total
 
 
-def definitions():
+def definitions(api,c=None):
     import adapter_registry
-    return [(a,r) for a in adapter_registry.REGISTRY.values() for r in a.cleanup]
+    import model_catalog
+    items=[(a,r) for a in adapter_registry.REGISTRY.values() for r in a.cleanup]
+    adapter=adapter_registry.REGISTRY.get("comfyui")
+    if adapter:
+        for record in model_catalog.image_records(api,c)[1:]:
+            def paths(api,r=record):
+                p=model_catalog.model_path(api,r)
+                return (p,p.with_name(p.name+".partial"))
+            def referenced(api,project,r=record):
+                selected=project["selection"].get("comfyui",{})
+                return r["id"] in project.get("image_models",[]) or (comfy_referenced(api,project) and selected.get("checkpoint")==r["filename"])
+            items.append((adapter,adapter_registry.ManagedResource("image-model:"+record["id"],record["name"],paths,referenced,stop_comfy,comfy_busy)))
+    return items
 
 
 def blockers(api,c,resource,projects,pid):
@@ -142,11 +156,12 @@ def plan(api,pid,c=None):
     projects=snapshot(api,c);target=next((p for p in projects if p["id"]==pid),None)
     if not target or not target["trash"]:raise ValueError("Move the project to trash before planning deletion")
     options=[]
-    for adapter,r in definitions():
-        try:relevant=target["valid"] and (adapter.capability in target["capabilities"] or r.referenced(api,target))
+    for adapter,r in definitions(api,c):
+        try:relevant=target["valid"] and (r.referenced(api,target) or (not r.id.startswith("image-model:") and adapter.capability in target["capabilities"]))
         except (ValueError,OSError,RuntimeError,TypeError):relevant=False
         if not relevant:continue
-        paths=r.paths(api)
+        try:paths=r.paths(api)
+        except (OSError,ValueError):continue
         if not any(exists(p) for p in paths):continue
         users,reason=blockers(api,c,r,projects,pid)
         size=None
@@ -185,7 +200,7 @@ def remove_paths(api,paths):
 
 
 def remove_selected(api,pid,requested):
-    catalog={r.id:r for _,r in definitions()}
+    catalog={r.id:r for _,r in definitions(api)}
     results=[]
     for name in requested:
         r=catalog[name]

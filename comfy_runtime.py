@@ -256,6 +256,10 @@ def action(api,pid,data):
         select_project(api,pid);return {"status":"ready"}
     if op=="stop":stop(api);return {"status":"stopped"}
     if op in ("remove","remove_model"):
+        if op=="remove" and api.rows("select a.id from agents a join projects p on p.id=a.project_id where p.deleted<>2 and a.image_model<>''"):
+            raise ValueError("Unassign graphic models from agents before removing the shared runtime")
+        if op=="remove_model" and api.rows("select a.id from agents a join projects p on p.id=a.project_id where p.deleted<>2 and a.image_model='image:sdxl-base'"):
+            raise ValueError("SDXL is assigned to an agent; unassign it before deleting")
         if data.get("confirm") is not True:raise ValueError("Confirm managed component removal")
         stop(api)
         if op=="remove" and root.exists():shutil.rmtree(root)

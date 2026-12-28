@@ -108,3 +108,8 @@ vm.runInContext("state.tab='trash';state.trash=[];state.purgeSummary={name:'Art'
 assert.match(node('#content').innerHTML,/Проект удалён: Art/);
 assert.match(node('#content').innerHTML,/Удалено · 1 КиБ/);
 assert.match(node('#content').innerHTML,/Компонент сохранён/);
+vm.runInContext("state.modelCatalog={tags:['llm','visual','image-generation','coding'],models:[{id:'llm:qwen',name:'qwen',kind:'language',installed:true,ready:true,tags:['llm','coding'],compat:{status:'likely',estimate:100}},{id:'image:sdxl-base',name:'SDXL',kind:'image',installed:true,ready:true,tags:['visual','image-generation'],compat:{status:'likely',estimate:200}}]};state.tab='system';state.modelFilter='image-generation';render()",context);
+assert.match(node('#content').innerHTML,/SDXL/);
+assert.doesNotMatch(node('#content').innerHTML,/data-model-tags="llm:qwen"/);
+assert.match(node('#content').innerHTML,/data-model-filter="coding"/);
+assert.match(vm.runInContext("imageModelFields({image_model:'image:sdxl-base'})",context),/value="image:sdxl-base" selected/);

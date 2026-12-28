@@ -3,6 +3,7 @@ import json
 import game
 import project_env
 import attachments
+import model_catalog
 
 BASE=["read","list"]
 def create(api,pid,model,qa_model=None):
@@ -37,9 +38,10 @@ def create(api,pid,model,qa_model=None):
         if len(roles)==1:roles.append(("Specialist","General project specialist","Complete the requested deliverable with supported tools.",BASE+["write"]))
         review=BASE+[perm for cap,perm in (("godot","godot"),("python","execute"),("design","inkscape")) if cap in caps]
         roles.append(("QA","Independent quality reviewer","Review actual deliverables, use available read-only and sandbox test tools for implementation. Assess actual pixels when provided; do not repair production files.",review))
+    image_default=model_catalog.default_image(api) if "comfyui" in caps else ""
     with api.db() as c:
         c.execute("begin immediate")
         if c.execute("select 1 from agents where project_id=?",(pid,)).fetchone():raise ValueError("Project already has agents")
-        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(pid,name,role,qa_model if i==len(roles)-1 else model,prompt,json.dumps(project_env.allowed(config,tools)))).lastrowid for i,(name,role,prompt,tools) in enumerate(roles)]
+        ids=[c.execute("insert into agents(project_id,name,role,model,prompt,tools,image_model) values(?,?,?,?,?,?,?)",(pid,name,role,qa_model if i==len(roles)-1 else model,prompt,json.dumps(project_env.allowed(config,tools)),image_default if "comfyui" in tools else "")).lastrowid for i,(name,role,prompt,tools) in enumerate(roles)]
         c.execute("insert into project_team(project_id,leader_id,reviewer_id,max_rounds,max_calls,max_minutes,approval) values(?,?,?,?,?,?,?) on conflict(project_id) do update set leader_id=excluded.leader_id,reviewer_id=excluded.reviewer_id,max_rounds=excluded.max_rounds,max_calls=excluded.max_calls,max_minutes=excluded.max_minutes,approval=excluded.approval,require_tests=0,require_godot=0",(pid,ids[0],ids[-1],3,48,60,1))
     return {"agents":ids,"vision_qa":attachments.vision(api,qa_model) if "comfyui" in caps else None}

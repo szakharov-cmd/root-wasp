@@ -1,0 +1,72 @@
+import hashlib
+import json
+import pathlib
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+import model_catalog as catalog
+import server, project_env, workspace, managed_cleanup, comfy_runtime
+
+class ModelCatalogTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        root=pathlib.Path(tmp.name)
+        for k,v in (("ROOT",root),("DATA",root/"data")):
+            p=patch.object(server,k,v);p.start();self.addCleanup(p.stop)
+        server.init()
+        self.addCleanup(lambda:catalog.CACHE.clear())
+
+    def project(self,name):
+        return server.execute("insert into projects(name,environment) values(?,?)",(name,json.dumps(project_env.normalize({"profile":"design"}))))
+
+    def checkpoint(self):
+        header=json.dumps({"model.diffusion_model.test":{},"first_stage_model.test":{},"conditioner.embedders.test":{}}).encode()
+        raw=struct.pack("<Q",len(header))+header
+        sha=hashlib.sha256(raw).hexdigest()
+        with patch.object(catalog,"hf_metadata",return_value=("a"*40,sha,len(raw))),patch.object(comfy_runtime,"check"),patch.object(comfy_runtime,"download",side_effect=lambda api,url,dest,*a:dest.write_bytes(raw)):
+            mid=catalog.image_import(server,"owner/model","image.safetensors")
+        return mid
+
+    def test_import_assignment_and_cleanup(self):
+        mid=self.checkpoint()
+        rec=catalog.resolve_image(server,mid)
+        self.assertEqual(rec["family"],"SDXL")
+        self.assertEqual(rec["sha256"],hashlib.sha256(catalog.model_path(server,rec).read_bytes()).hexdigest())
+        pid=self.project("Design")
+        d={"name":"Artist","model":"qwen:9b","tools":["comfyui","write"],"image_model":mid}
+        args=server.agent_data(d,pid)
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools,context,image_model) values(?,?,?,?,?,?,?,?)",(pid,*args))
+        self.assertEqual(server.one("select image_model from agents where id=?",(aid,))["image_model"],mid)
+        self.assertEqual(catalog.references(server,mid),["Design"])
+        with self.assertRaisesRegex(ValueError,"Model used"):
+            catalog.action(server,{"action":"remove","id":mid,"confirm":True})
+        with self.assertRaisesRegex(ValueError,"permissions"):
+            server.agent_data({**d,"tools":[]},pid)
+        other=self.project("Other")
+        server.execute("insert into agents(project_id,name,role,model,prompt,tools,context,image_model) values(?,?,?,?,?,?,?,?)",(other,*args))
+        workspace.trash(server,pid,True)
+        cleanup_id="image-model:"+mid
+        plan={x["id"]:x for x in managed_cleanup.plan(server,pid)["shared"]}
+        self.assertFalse(plan[cleanup_id]["eligible"])
+        server.execute("update agents set image_model='' where project_id=?",(other,))
+        plan={x["id"]:x for x in managed_cleanup.plan(server,pid)["shared"]}
+        self.assertTrue(plan[cleanup_id]["eligible"])
+        workspace.purge(server,pid,"Design",False,[cleanup_id])
+        self.assertFalse(catalog.image_installed(server,rec))
+
+    def test_catalog_tags(self):
+        with patch.object(server,"ollama",return_value={"capabilities":["completion","vision","thinking","tools"]}):
+            hw={"gpus":[{"total":16*1024**3,"free":15*1024**3}],"ram_available":32*1024**3,"platform":"Linux"}
+            c=catalog.catalog(server,{"models":[{"name":"qwen-coder","size":5*1024**3}]},hw)
+        self.assertEqual(set(c["models"][0]["tags"]),{"llm","vision","visual","thinking","coding","tools"})
+        self.assertIn("image-generation",c["models"][1]["tags"])
+
+    def test_source_validation(self):
+        self.assertEqual(catalog.hf_language("https://huggingface.co/owner/repo","Q4_K_M"),"hf.co/owner/repo:Q4_K_M")
+        for bad in ("https://example.com/owner/repo","https://huggingface.co/owner/repo?token=secret","owner/../repo","owner/repo/resolve/main"):
+            with self.assertRaises(ValueError):catalog.hf_repo(bad)
+        for bad in ("../model.safetensors","model.ckpt","https://other.com/model.safetensors"):
+            with self.assertRaises(ValueError):catalog.file_name(bad)
+        p=server.DATA/"lora.safetensors";h=b'{"lora.test":{}}';p.write_bytes(struct.pack("<Q",len(h))+h)
+        with self.assertRaisesRegex(ValueError,"complete SD"):catalog.checkpoint_family(p)
