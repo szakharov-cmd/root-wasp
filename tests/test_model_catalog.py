@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import model_catalog as catalog
-import server, project_env, workspace, managed_cleanup, comfy_runtime
+import server, project_env, workspace, managed_cleanup, image_runtime
 
 class ModelCatalogTests(unittest.TestCase):
     def setUp(self):
@@ -24,7 +24,7 @@ class ModelCatalogTests(unittest.TestCase):
         header=json.dumps({"model.diffusion_model.test":{},"first_stage_model.test":{},"conditioner.embedders.test":{}}).encode()
         raw=struct.pack("<Q",len(header))+header
         sha=hashlib.sha256(raw).hexdigest()
-        with patch.object(catalog,"hf_metadata",return_value=("a"*40,sha,len(raw))),patch.object(comfy_runtime,"check"),patch.object(comfy_runtime,"download",side_effect=lambda api,url,dest,*a:dest.write_bytes(raw)):
+        with patch.object(catalog,"hf_metadata",return_value=("a"*40,sha,len(raw))),patch.object(image_runtime,"check"),patch.object(image_runtime,"download",side_effect=lambda api,url,dest,*a:dest.write_bytes(raw)):
             mid=catalog.image_import(server,"owner/model","image.safetensors")
         return mid
 
@@ -34,7 +34,7 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(rec["family"],"SDXL")
         self.assertEqual(rec["sha256"],hashlib.sha256(catalog.model_path(server,rec).read_bytes()).hexdigest())
         pid=self.project("Design")
-        d={"name":"Artist","model":"qwen:9b","tools":["comfyui","write"],"image_model":mid}
+        d={"name":"Artist","model":"qwen:9b","tools":["image_generation","write"],"image_model":mid}
         args=server.agent_data(d,pid)
         aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools,context,image_model) values(?,?,?,?,?,?,?,?)",(pid,*args))
         self.assertEqual(server.one("select image_model from agents where id=?",(aid,))["image_model"],mid)

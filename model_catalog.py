@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-import comfy_runtime as runtime
+import image_runtime as runtime
 
 TAGS=("llm","visual","vision","image-generation","coding","thinking","tools","embedding","multilingual","audio")
 BASE_ID="image:sdxl-base"
@@ -22,6 +22,50 @@ def init(c):
         c.execute("alter table agents add column image_model text not null default ''")
     c.execute("create table if not exists image_models(id text primary key,name text not null,filename text not null unique,repo text not null,revision text not null,source_file text not null,sha256 text not null,size integer not null,family text not null)")
     c.execute("create table if not exists model_labels(id text primary key,tags text not null)")
+
+def migrate_permissions(c):
+    # Preserve existing agent/project roles; old tool names are never exposed.
+    if "environment" in {r[1] for r in c.execute("pragma table_info(projects)")}:
+        for p in c.execute("select id,environment from projects where environment<>''").fetchall():
+            try:
+                env=json.loads(p["environment"])
+                if "comfyui" in env.get("capabilities",[]):
+                    env["capabilities"]=["image_generation" if x=="comfyui" else x for x in env["capabilities"]]
+                    c.execute("update projects set environment=? where id=?",(json.dumps(env),p["id"]))
+            except (ValueError,TypeError):continue
+    for a in c.execute("select id,tools,prompt from agents").fetchall():
+        try:tools=json.loads(a["tools"])
+        except (ValueError,TypeError):continue
+        if "comfyui" in tools or "comfyui_generate" in a["prompt"]:
+            tools=list(dict.fromkeys("image_generation" if t=="comfyui" else t for t in tools))
+            c.execute("update agents set tools=?,prompt=? where id=?",(json.dumps(tools),a["prompt"].replace("comfyui_generate","generate_image"),a["id"]))
+
+def migrate_legacy(api,c):
+    # Move only the owned model directory, never delete old dependencies or unknown files.
+    old=api.DATA/"comfyui-models";new=api.DATA/"image-models"
+    if old.is_dir() and not old.is_symlink() and not new.exists() and not new.is_symlink():
+        old.rename(new)
+    records={r["filename"]:r for r in image_records(api,c)}
+    if old.is_dir() and not old.is_symlink() and new.is_dir() and not new.is_symlink():
+        for filename in records:
+            src=old/filename;dst=new/filename
+            if src.is_file() and not src.is_symlink() and not dst.exists() and not dst.is_symlink():src.rename(dst)
+    for r in records.values():
+        if r["family"]=="SD 1.x/2.x" and image_installed(api,r):
+            try:family=checkpoint_family(model_path(api,r))
+            except (OSError,ValueError,TypeError):family="unsupported"
+            c.execute("update image_models set family=? where id=?",(family,r["id"]))
+    for p in c.execute("select id,components from projects").fetchall():
+        try:cfg=json.loads(p["components"])
+        except (ValueError,TypeError):continue
+        if "comfyui" not in cfg:continue
+        legacy=cfg.pop("comfyui")
+        record=records.get(legacy.get("checkpoint","")) if isinstance(legacy,dict) else None
+        if record and image_installed(api,record):
+            for a in c.execute("select id,tools,image_model from agents where project_id=?",(p["id"],)).fetchall():
+                if not a["image_model"] and "image_generation" in json.loads(a["tools"]):
+                    c.execute("update agents set image_model=? where id=?",(record["id"],a["id"]))
+        c.execute("update projects set components=? where id=?",(json.dumps(cfg),p["id"]))
 
 def key(api):return str(api.DATA)
 def job(api):
@@ -54,11 +98,12 @@ def resolve_image(api,model_id,require_runtime=False):
     if not isinstance(model_id,str):raise ValueError("Invalid image model")
     record=next((x for x in image_records(api) if x["id"]==model_id),None)
     if not record or not image_installed(api,record):raise ValueError("Image model is not installed; open the model catalog")
+    if record["family"] not in ("SDXL","SD1"):raise ValueError("This checkpoint is not supported by direct image inference (SDXL / SD 1.x required)")
     if require_runtime and not runtime.installed(runtime.paths(api)[0]):raise ValueError("Install the image model runtime from the model catalog")
     return record
 
 def default_image(api):
-    try:return next((r["id"] for r in image_records(api) if image_installed(api,r)),"")
+    try:return next((r["id"] for r in image_records(api) if image_installed(api,r) and r["family"] in ("SDXL","SD1")),"")
     except (OSError,ValueError):return ""
 
 def capabilities(api,name):
@@ -96,8 +141,8 @@ def catalog(api,ollama=None,hw=None):
     for r in image_records(api):
         present=image_installed(api,r);estimate=max(8*1024**3,r["size"]+3*1024**3)
         state="likely" if supported and gpu>=estimate else "tight" if supported else "unknown"
-        items.append({"id":r["id"],"name":r["name"],"provider":"comfyui","kind":"image","installed":present,"ready":present and ready,"size":r["size"],"tags":sorted(set(["visual","image-generation",*labels.get(r["id"],[])])),"manual_tags":labels.get(r["id"],[]),"source":"Hugging Face","repo":r["repo"],"family":r["family"],"compat":{"status":state,"estimate":estimate,"reason":"Estimated total VRAM; Linux NVIDIA required"},"supported":supported})
-    return {"models":items,"job":job(api),"image_job":runtime.job(api),"tags":list(TAGS),"image_runtime":{"installed":ready,"running":bool(runtime.process(api)),"job":runtime.job(api)}}
+        items.append({"id":r["id"],"name":r["name"],"provider":"image_generation","kind":"image","installed":present,"ready":present and ready and r["family"] in ("SDXL","SD1"),"size":r["size"],"tags":sorted(set(["visual","image-generation",*labels.get(r["id"],[])])),"manual_tags":labels.get(r["id"],[]),"source":"Hugging Face","repo":r["repo"],"family":r["family"],"architecture_supported":r["family"] in ("SDXL","SD1"),"compat":{"status":state,"estimate":estimate,"reason":"Estimated total VRAM; Linux NVIDIA required"},"supported":supported and r["family"] in ("SDXL","SD1")})
+    return {"models":items,"job":job(api),"image_job":runtime.job(api),"tags":list(TAGS),"image_runtime":{"installed":ready,"running":bool(runtime.process(api)),"job":runtime.job(api),"legacy":runtime.legacy_info(api),"log":runtime.tail((api.ROOT/".rootwasp/image-runtime/install.log"))}}
 
 def hf_repo(value):
     value=str(value or "").strip()
@@ -147,7 +192,10 @@ def checkpoint_family(path):
     keys=obj.keys()
     if not any(k.startswith("model.diffusion_model.") for k in keys) or not any(k.startswith("first_stage_model.") for k in keys):raise ValueError("Only complete SD/SDXL checkpoints are supported, not LoRA or split weights")
     if any(k.startswith("conditioner.embedders.") for k in keys):return "SDXL"
-    if any(k.startswith("cond_stage_model.") for k in keys):return "SD 1.x/2.x"
+    if any(k.startswith("cond_stage_model.") for k in keys):
+        dims={tuple(v.get("shape",[]))[-1] for k,v in obj.items() if k.endswith("attn2.to_k.weight") and isinstance(v,dict) and v.get("shape")}
+        if dims=={768}:return "SD1"
+        raise ValueError("Only SD 1.x (768-dimensional cross-attention) and SDXL are supported; SD 2.x is not yet supported")
     raise ValueError("Checkpoint has no supported text encoder")
 
 def image_import(api,repo,source):
@@ -180,7 +228,7 @@ def download_image(api,r):
             if final.exists() or final.is_symlink():raise ValueError("Checkpoint path already exists")
             partial.rename(final)
         finally:partial.unlink(missing_ok=True)
-    api.execute("insert into image_models(id,name,filename,repo,revision,source_file,sha256,size,family) values(?,?,?,?,?,?,?,?,?) on conflict(id) do nothing",tuple(r[k] for k in ("id","name","filename","repo","revision","source_file","sha256","size"))+(family,))
+    api.execute("insert into image_models(id,name,filename,repo,revision,source_file,sha256,size,family) values(?,?,?,?,?,?,?,?,?) on conflict(id) do update set family=excluded.family",tuple(r[k] for k in ("id","name","filename","repo","revision","source_file","sha256","size"))+(family,))
 
 def ensure_idle(api):
     if busy(api) or runtime.busy(api):raise ValueError("Wait for the current model operation")
@@ -220,19 +268,28 @@ def start_job(api,kind,fn):
     return {"status":"running"}
 
 def references(api,mid):
-    # Preserve agents and projects in trash. Legacy project checkpoint also counts.
+    # Preserve agents and projects in trash.
     with api.db() as c:
         if mid.startswith("llm:"):
             return [r["name"] for r in c.execute("select distinct p.name from projects p join agents a on a.project_id=p.id where p.deleted<>2 and a.model=?",(mid[4:],))]
-        filename=next((x["filename"] for x in image_records(api,c) if x["id"]==mid),None)
         users=[]
         for p in c.execute("select id,name,components from projects where deleted<>2").fetchall():
-            cfg=json.loads(p["components"]).get("comfyui",{})
-            if ((cfg.get("mode")=="managed" or str(cfg.get("port"))==str(runtime.PORT)) and cfg.get("checkpoint")==filename) or c.execute("select 1 from agents where project_id=? and image_model=?",(p["id"],mid)).fetchone():users.append(p["name"])
+            if c.execute("select 1 from agents where project_id=? and image_model=?",(p["id"],mid)).fetchone():users.append(p["name"])
         return users
 
 def action(api,data):
     op=data.get("action")
+    if op=="remove_legacy":
+        ensure_idle(api)
+        if data.get("confirm") is not True:raise ValueError("Confirm old runtime removal")
+        runtime.remove_legacy(api);return {"status":"ready"}
+    if op=="remove_runtime":
+        ensure_idle(api)
+        if data.get("confirm") is not True:raise ValueError("Confirm image runtime removal")
+        if api.rows("select a.id from agents a join projects p on p.id=a.project_id where p.deleted<>2 and a.image_model<>''"):raise ValueError("Unassign image models before removing their runtime")
+        import managed_cleanup
+        runtime.stop(api);managed_cleanup.remove_paths(api,(runtime.paths(api)[0],))
+        return {"status":"ready"}
     if op=="tags":
         mid=data.get("id");tags=data.get("tags")
         if not isinstance(tags,list) or any(x not in TAGS for x in tags):raise ValueError("Invalid model tags")
@@ -258,6 +315,7 @@ def action(api,data):
         else:
             r=next((x for x in image_records(api) if x["id"]==data.get("id")),None)
             if not r:raise ValueError("Unknown graphic model")
+            if r["family"] not in ("SDXL","SD1"):raise ValueError("Unsupported checkpoint architecture")
             fn= (lambda:runtime.download_model(api)) if r["id"]==BASE_ID else (lambda:download_image(api,r))
         def work():
             runtime.stop(api)

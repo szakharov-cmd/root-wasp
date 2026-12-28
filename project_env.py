@@ -21,7 +21,7 @@ PROFILES = {
     "general": {"label":"General / assistant","capabilities":[]},
     "python": {"label":"Python / software","capabilities":["python"]},
     "godot": {"label":"2D game / Godot","capabilities":["godot"]},
-    "design": {"label":"Design / visual assets","capabilities":["design","comfyui"]},
+    "design": {"label":"Design / visual assets","capabilities":["design","image_generation"]},
     "custom": {"label":"Custom","capabilities":[]},
 }
 
@@ -43,7 +43,7 @@ def infer(c,p):
     if "execute" in tools or (team and team["require_tests"]):caps.append("python")
     if "godot" in tools or (team and team["require_godot"]) or (p["repo"] and (pathlib.Path(p["repo"])/"project.godot").is_file()):caps.append("godot")
     if "inkscape" in tools:caps.append("design")
-    if "comfyui" in tools:caps.append("comfyui")
+    if "image_generation" in tools:caps.append("image_generation")
     return normalize({"profile":caps[0] if len(caps)==1 and caps[0] in PROFILES else "custom" if caps else "general","capabilities":caps})
 
 def init(c):

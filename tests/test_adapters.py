@@ -36,7 +36,7 @@ class AdapterTests(unittest.TestCase):
     def task(self,pid,aid,status="running"):
         return server.execute("insert into tasks(project_id,agent_id,prompt,status,created) values(?,?,?,?,?)",(pid,aid,"Create asset",status,time.time()))
     def test_registry_and_permissions(self):
-        self.assertEqual(set(registry.REGISTRY),{"python","godot","inkscape","comfyui"})
+        self.assertEqual(set(registry.REGISTRY),{"python","godot","inkscape","image_generation"})
         env=project_env.get(server,self.pid)
         def names(p):return {t["function"]["name"] for t in registry.exposed(env,p)}
         self.assertEqual(names(["inkscape","read"]),{"inkscape_inspect"})

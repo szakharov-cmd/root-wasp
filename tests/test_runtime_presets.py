@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch, MagicMock
-import server, project_env, comfy_runtime as runtime, comfy_adapter, team_presets, workflow, attachments
+import server, project_env, image_runtime as runtime, model_catalog as catalog, team_presets, workflow, attachments
 
 class RuntimePresetTests(unittest.TestCase):
     def setUp(self):
@@ -16,6 +16,7 @@ class RuntimePresetTests(unittest.TestCase):
         server.init()
         self.pid=self.project("design")
         self.addCleanup(lambda:runtime.JOBS.pop(str(base),None))
+        self.addCleanup(catalog.JOBS.clear)
     def project(self,profile,caps=None):
         env={"profile":profile}
         if caps is not None:env["capabilities"]=caps
@@ -26,7 +27,7 @@ class RuntimePresetTests(unittest.TestCase):
             ("python",None,["Lead","Architect","Developer","QA"]),
             ("godot",None,["Producer","Game Designer","Game Developer","QA"]),
             ("design",None,["Art Director","Image Artist","Vector Designer","Visual QA"]),
-            ("custom",["python","comfyui"],["Lead","Architect","Developer","Image Artist","QA"])]:
+            ("custom",["python","image_generation"],["Lead","Architect","Developer","Image Artist","QA"])]:
             pid=self.project(profile,caps)
             with patch.object(server,"models",return_value={"models":[{"name":"local"},{"name":"vision"}]}),patch.object(attachments,"vision",return_value=True):
                 result=team_presets.create(server,pid,"local","vision")
@@ -44,30 +45,25 @@ class RuntimePresetTests(unittest.TestCase):
         with patch.object(server,"models",return_value={"models":[]}):
             with self.assertRaises(ValueError):team_presets.create(server,self.pid,"missing")
         self.assertEqual(server.rows("select * from agents where project_id=?",(self.pid,)),[])
-    def test_managed_install_action_selects_project_and_keeps_model_on_remove(self):
+    def test_managed_install_and_remove_runtime_preserves_model(self):
         root,models=runtime.paths(server)
         def setup(api):
-            (root/"app").mkdir(parents=True)
-            (root/"app/main.py").touch()
             (root/"venv/bin").mkdir(parents=True)
             (root/"venv/bin/python").touch()
-            (root/"ready.json").write_text(json.dumps({"version":runtime.COMFY_VERSION}))
+            (root/"ready.json").write_text(json.dumps({"version":runtime.VERSION}))
         def model(api):
             models.mkdir(parents=True);(models/runtime.MODEL).write_bytes(b"fixture")
-        with patch.object(runtime,"supported",return_value=(True,16*runtime.GIB)),patch.object(runtime.shutil,"disk_usage",return_value=MagicMock(free=100*runtime.GIB)),patch.object(runtime,"install_runtime",side_effect=setup),patch.object(runtime,"download_model",side_effect=model),patch.object(runtime,"start") as start:
-            runtime.action(server,self.pid,{"action":"install","with_model":True})
+        with patch.object(runtime,"supported",return_value=(True,16*runtime.GIB)),patch.object(runtime,"install_runtime",side_effect=setup),patch.object(runtime,"download_model",side_effect=model):
+            catalog.action(server,{"action":"install_image","id":catalog.BASE_ID})
             until=time.monotonic()+3
-            while runtime.busy(server) and time.monotonic()<until:time.sleep(.01)
-            self.assertEqual(runtime.job(server)["status"],"ready",runtime.job(server))
-            start.assert_called_once()
+            while catalog.busy(server) and time.monotonic()<until:time.sleep(.01)
+            self.assertEqual(catalog.job(server)["status"],"ready",catalog.job(server))
         self.assertTrue(runtime.installed(root))
-        self.assertEqual(comfy_adapter.settings(server,self.pid)["mode"],"managed")
-        self.assertEqual(comfy_adapter.settings(server,self.pid)["port"],8189)
-        with self.assertRaises(ValueError):runtime.action(server,self.pid,{"action":"remove"})
-        runtime.action(server,self.pid,{"action":"remove","confirm":True})
+        with self.assertRaises(ValueError):catalog.action(server,{"action":"remove_runtime"})
+        catalog.action(server,{"action":"remove_runtime","confirm":True})
         self.assertFalse(root.exists())
         self.assertEqual((models/runtime.MODEL).read_bytes(),b"fixture")
-        runtime.action(server,self.pid,{"action":"remove_model","confirm":True})
+        catalog.action(server,{"action":"remove","id":catalog.BASE_ID,"confirm":True})
         self.assertFalse((models/runtime.MODEL).exists())
         self.assertTrue(server.one("select id from projects where id=?",(self.pid,)))
     def test_model_download_checksum_and_no_overwrite(self):
@@ -85,10 +81,39 @@ class RuntimePresetTests(unittest.TestCase):
     def test_refuse_runtime_removal_during_active_task(self):
         server.execute("insert into tasks(project_id,agent_id,prompt,status,created) values(?,?,?,?,?)",(self.pid,0,"Job","running",time.time()))
         with patch.object(runtime,"stop") as stop:
-            with self.assertRaises(ValueError):runtime.action(server,self.pid,{"action":"remove","confirm":True})
+            with self.assertRaises(ValueError):catalog.action(server,{"action":"remove_runtime","confirm":True})
             stop.assert_not_called()
-    def test_external_port_remains_independent(self):
-        with patch.object(comfy_adapter,"choices",return_value=["base.safetensors"]),patch.object(runtime,"supported",return_value=(False,0)):
-            st=comfy_adapter.configure(server,self.pid,{"mode":"local","port":8188,"checkpoint":"base.safetensors","exclusive":True})
-        self.assertTrue(st["ready"]);self.assertEqual(st["selection"]["mode"],"local")
-        self.assertFalse(st["runtime"]["installed"])
+    def test_direct_worker_subprocess_and_cancellation(self):
+        import sys
+        root,_=runtime.paths(server)
+        (root/"venv/bin").mkdir(parents=True)
+        (root/"venv/bin/python").symlink_to(sys.executable)
+        (root/"ready.json").write_text(json.dumps({"version":runtime.VERSION}))
+        worker=server.ROOT/"image_worker.py"
+        worker.write_text("import os,sys,pathlib,json,time\nassert os.environ['HF_HUB_OFFLINE']=='1'\np=pathlib.Path(sys.argv[2])\nif json.loads(p.read_text()).get('slow'):time.sleep(30)\n(p.parent/'result.png').write_bytes(b'fixture')\n")
+        work=server.ROOT/"scratch";work.mkdir()
+        self.assertEqual(runtime.generate(server,{},work,lambda:False,time.monotonic()+5),b"fixture")
+        self.assertIsNone(runtime.process(server))
+        t=time.monotonic()
+        with self.assertRaisesRegex(ValueError,"cancelled"):
+            runtime.generate(server,{"slow":True},work,lambda:time.monotonic()-t>.15,time.monotonic()+5)
+        self.assertIsNone(runtime.process(server))
+    def test_legacy_migration_and_safe_cleanup(self):
+        root=server.ROOT/".rootwasp/comfyui";root.mkdir(parents=True)
+        (root/"ready.json").write_text('{"version":"v0.50.0"}')
+        old=server.DATA/"comfyui-models";old.mkdir()
+        (old/runtime.MODEL).write_bytes(b"fixture")
+        server.execute("update projects set environment=?,components=? where id=?",(json.dumps({"profile":"custom","capabilities":["comfyui"]}),json.dumps({"comfyui":{"mode":"managed","port":8189,"checkpoint":runtime.MODEL}}),self.pid))
+        aid=server.execute("insert into agents(project_id,name,role,model,prompt,tools) values(?,?,?,?,?,?)",(self.pid,"Artist","art","local","Use comfyui_generate",json.dumps(["write","comfyui"])))
+        with patch.object(catalog,"image_installed",return_value=True):server.init()
+        self.assertEqual(project_env.get(server,self.pid)["capabilities"],["image_generation"])
+        agent=server.one("select * from agents where id=?",(aid,))
+        self.assertEqual(agent["image_model"],catalog.BASE_ID)
+        self.assertEqual(json.loads(agent["tools"]),["write","image_generation"])
+        self.assertEqual(agent["prompt"],"Use generate_image")
+        self.assertFalse(old.exists())
+        self.assertTrue((server.DATA/"image-models"/runtime.MODEL).is_file())
+        self.assertTrue(runtime.legacy_info(server)["safe"])
+        catalog.action(server,{"action":"remove_legacy","confirm":True})
+        self.assertFalse(root.exists())
+        self.assertTrue((server.DATA/"image-models"/runtime.MODEL).is_file())

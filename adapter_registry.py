@@ -96,5 +96,5 @@ def run(api,pid,tid,name,args,permissions,deadline,manual=False,image_model=None
     api.check_stop(tid)
     cancel=lambda:bool(api.one("select stop_requested from tasks where id=?",(tid,))["stop_requested"])
     kwargs={"tid":tid} if a.task_aware else {}
-    if a.id=="comfyui" and image_model:kwargs["image_model"]=image_model
+    if a.id=="image_generation" and image_model:kwargs["image_model"]=image_model
     return a.execute(api,pid,name,args,permissions,deadline,cancel,**kwargs)

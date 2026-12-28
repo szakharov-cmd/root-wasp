@@ -7,7 +7,7 @@ import adapter_registry as registry
 import attachments
 import workspace
 import deliverables
-import comfy_adapter
+import image_adapter
 
 ACTIVE = ("queued", "running", "waiting_approval", "paused", "interrupted")
 MAX_PLAN = 6
@@ -491,8 +491,8 @@ def run(api,tid):
                         current["adapter_review"]=text_agent(reviewer,qa_base+"\nExecutor report: "+current["work"][:5000]+"\nInspect actual relevant project files with read-only adapter tools where applicable. Use recorded evidence. Do not invent visual assessment or modify files.",("read","list",*review_perms))
                         save()
                     if current.get("adapter_review"):qa_base+="\nIndependent technical inspection: "+current["adapter_review"][:4000]
-                if current.get("review") is None and "comfyui" in env["capabilities"] and step is state["steps"][-1]:
-                    visuals=comfy_adapter.visual_outputs(api,task["project_id"],tid)
+                if current.get("review") is None and "image_generation" in env["capabilities"] and step is state["steps"][-1]:
+                    visuals=image_adapter.visual_outputs(api,task["project_id"],tid)
                     if visuals:
                         if not attachments.vision(api,reviewer["model"]):
                             current["review"]={"verdict":"FAIL","code":"user_action","feedback":"Raster output exists, but the configured QA model has no confirmed vision capability. Select a local vision QA model and restart or create a follow-up; inspect the saved image yourself in the meantime."}

@@ -20,7 +20,7 @@ check_user() {
     # producing an unsafe systemd configuration.
     case "$APP$UNIT_DIR" in *\"*|*%*|*\\*|*\$*|*$'\n'*|*$'\r'*|*$'\t'*) die 'Use a simpler checkout/configuration path.';; esac
     [[ "$UNIT_DIR" == /* ]] || die 'XDG_CONFIG_HOME must be absolute.'
-    for p in "$STATE" "$RUNTIME" "$APP/data" "$OLLAMA_HOME" "$OLLAMA_MODELS_DIR" "$APP/data/comfyui-models"; do
+    for p in "$STATE" "$RUNTIME" "$APP/data" "$OLLAMA_HOME" "$OLLAMA_MODELS_DIR" "$APP/data/comfyui-models" "$APP/data/image-models"; do
         [[ ! -L "$p" ]] || die "Refusing to manage symlink: $p"
     done
     command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1 ||

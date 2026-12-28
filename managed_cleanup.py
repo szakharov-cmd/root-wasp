@@ -29,34 +29,30 @@ def godot_referenced(api,project):
     return "godot" in project["capabilities"]
 
 
-def comfy_runtime_paths(api):
-    return (api.ROOT/".rootwasp/comfyui",)
+def image_runtime_paths(api):
+    return (api.ROOT/".rootwasp/image-runtime",)
 
 
-def comfy_model_paths(api):
-    import comfy_runtime
-    models=api.DATA/"comfyui-models"
-    return (models/comfy_runtime.MODEL,models/(comfy_runtime.MODEL+".partial"))
+def image_model_paths(api):
+    import image_runtime
+    models=api.DATA/"image-models"
+    return (models/image_runtime.MODEL,models/(image_runtime.MODEL+".partial"))
 
 
-def comfy_referenced(api,project):
-    import comfy_runtime
-    selected=project["selection"].get("comfyui",{})
-    if project.get("image_models"):return True
-    if not selected:return False
-    # Keep both the explicit managed instance and legacy local configurations
-    # pointed at its port, even if a capability was temporarily disabled.
-    return selected.get("mode")=="managed" or str(selected.get("port",""))==str(comfy_runtime.PORT)
+def image_referenced(api,project):
+    return bool(project.get("image_models"))
+
+def base_image_referenced(api,project):
+    return "image:sdxl-base" in project.get("image_models",[])
+
+def stop_image(api):
+    import image_runtime
+    image_runtime.stop(api)
 
 
-def stop_comfy(api):
-    import comfy_runtime
-    comfy_runtime.stop(api)
-
-
-def comfy_busy(api):
-    import comfy_runtime
-    return comfy_runtime.busy(api)
+def image_busy(api):
+    import image_runtime
+    return image_runtime.busy(api)
 
 
 def snapshot(api,c):
@@ -123,16 +119,15 @@ def definitions(api,c=None):
     import adapter_registry
     import model_catalog
     items=[(a,r) for a in adapter_registry.REGISTRY.values() for r in a.cleanup]
-    adapter=adapter_registry.REGISTRY.get("comfyui")
+    adapter=adapter_registry.REGISTRY.get("image_generation")
     if adapter:
         for record in model_catalog.image_records(api,c)[1:]:
             def paths(api,r=record):
                 p=model_catalog.model_path(api,r)
                 return (p,p.with_name(p.name+".partial"))
             def referenced(api,project,r=record):
-                selected=project["selection"].get("comfyui",{})
-                return r["id"] in project.get("image_models",[]) or (comfy_referenced(api,project) and selected.get("checkpoint")==r["filename"])
-            items.append((adapter,adapter_registry.ManagedResource("image-model:"+record["id"],record["name"],paths,referenced,stop_comfy,comfy_busy)))
+                return r["id"] in project.get("image_models",[])
+            items.append((adapter,adapter_registry.ManagedResource("image-model:"+record["id"],record["name"],paths,referenced,stop_image,image_busy)))
     return items
 
 
